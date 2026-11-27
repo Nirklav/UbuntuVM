@@ -1,0 +1,19 @@
+[Unit]
+Description=UbuntuVM Xfce desktop
+Requires=ubuntuvm-display.service
+After=ubuntuvm-display.service
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu
+RuntimeDirectory=ubuntuvm-session
+RuntimeDirectoryMode=0700
+Environment=DISPLAY=:0 XAUTHORITY=/run/ubuntuvm-display/Xauthority XDG_RUNTIME_DIR=/run/ubuntuvm-session XDG_SESSION_TYPE=x11
+ExecStart=/usr/bin/dbus-run-session -- /usr/bin/xfce4-session
+ExecStartPost=/usr/local/libexec/ubuntuvm/wait-desktop.sh
+StandardOutput=journal+console
+StandardError=journal+console
+TimeoutStartSec=120
+
+[Install]
+WantedBy=graphical.target multi-user.target

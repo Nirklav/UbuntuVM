@@ -1,0 +1,50 @@
+--- a/meson.build
++++ b/meson.build
+@@ -1371,7 +1371,7 @@
+ rt = not_found
+ if host_os != 'windows'
+   have_shm_open = cc.has_function('shm_open')
+-  if not have_shm_open
++  if not have_shm_open and cc.get_define('__ANDROID__') == ''
+     rt = cc.find_library('rt', required: true)
+   endif
+ endif
+--- a/backends/meson.build
++++ b/backends/meson.build
+@@ -14,7 +14,9 @@
+   system_ss.add(files('rng-random.c'))
+   if host_os != 'emscripten'
+     system_ss.add(files('hostmem-file.c'))
+-    system_ss.add([files('hostmem-shm.c'), rt])
++    if have_shm_open or rt.found()
++      system_ss.add([files('hostmem-shm.c'), rt])
++    endif
+   endif
+ endif
+ if host_os == 'linux'
+--- a/util/oslib-posix.c
++++ b/util/oslib-posix.c
+@@ -53,6 +53,7 @@
+ #endif
+ 
+ #include "qemu/memalign.h"
++#include "qemu/memfd.h"
+ #include "qemu/mmap-alloc.h"
+ 
+ #define MAX_MEM_PREALLOC_THREAD_COUNT 32
+@@ -983,6 +984,9 @@
+ 
+ int qemu_shm_alloc(size_t size, Error **errp)
+ {
++#ifdef __ANDROID__
++    return qemu_memfd_create("qemu-shm", size, false, 0, 0, errp);
++#else
+     g_autoptr(GString) shm_name = g_string_new(NULL);
+     int fd, oflag, cur_sequence;
+     static int sequence;
+@@ -1031,4 +1035,5 @@
+     }
+ 
+     return fd;
++#endif
+ }

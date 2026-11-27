@@ -1,0 +1,41 @@
+FROM ubuntu:24.04 AS guest
+
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates dbus-x11 iproute2 sudo systemd systemd-sysv udev \
+        fonts-dejavu-core tigervnc-standalone-server util-linux x11-utils xauth xfce4 xfce4-terminal \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        dbus busybox-initramfs initramfs-tools linux-image-virtual \
+    && printf 'virtio_pci\nvirtio_blk\nvirtio_net\next4\n' >> /etc/initramfs-tools/modules \
+    && printf 'RESUME=none\n' > /etc/initramfs-tools/conf.d/resume \
+    && update-initramfs -u \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY files/ /
+RUN if ! id ubuntu >/dev/null 2>&1; then useradd --uid 1000 --create-home ubuntu; fi \
+    && usermod --shell /bin/bash --password '*' ubuntu \
+    && printf 'ubuntu ALL=(ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/ubuntuvm \
+    && chmod 0440 /etc/sudoers.d/ubuntuvm \
+    && chmod 0755 /usr/local/libexec/ubuntuvm/*.sh \
+    && chmod 0644 /etc/systemd/system/ubuntuvm-*.service \
+    && systemctl --root=/ enable ubuntuvm-network.service ubuntuvm-desktop.service
+
+FROM --platform=$BUILDPLATFORM ubuntu:24.04 AS pack
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends e2fsprogs \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=guest / /guest/
+RUN mkdir -p /out /guest/dev /guest/proc /guest/sys /guest/run /guest/tmp \
+    && chmod 1777 /guest/tmp \
+    && printf 'ubuntu-vm\n' > /guest/etc/hostname \
+    && printf '127.0.0.1 localhost\n127.0.1.1 ubuntu-vm\n::1 localhost ip6-localhost\n' > /guest/etc/hosts \
+    && cp /guest/boot/vmlinuz-* /out/kernel \
+    && cp /guest/boot/initrd.img-* /out/initrd \
+    && mke2fs -q -t ext4 -d /guest /out/system.img 4G \
+    && gzip -1 /out/system.img
+
+FROM scratch AS artifact
+COPY --from=pack /out/ /

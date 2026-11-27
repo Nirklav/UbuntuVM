@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">UbuntuVM</string>
+    <string name="vm_controls">Virtual machine controls</string>
+    <string name="vm_notification_channel">Ubuntu virtual machine</string>
+    <string name="vm_notification_starting">Starting Ubuntu</string>
+    <string name="vm_notification_running">Ubuntu is running</string>
+    <string name="vm_start">Start Ubuntu</string>
+    <string name="vm_starting">Starting Ubuntu…</string>
+    <string name="vm_preparing_disk">Preparing the Ubuntu disk…</string>
+    <string name="vm_booting">Booting Ubuntu…</string>
+    <string name="vm_stopping">Shutting down Ubuntu…</string>
+    <string name="vm_connecting">Connecting to UbuntuVM…</string>
+    <string name="vm_service_unavailable">Couldn’t connect to UbuntuVM.</string>
+    <string name="vm_start_failed">Couldn’t start Ubuntu.</string>
+    <string name="vm_requires_arm64">The QEMU build requires an ARM64 Android device.</string>
+    <string name="vm_runtime_missing">The Android ARM64 QEMU runtime is missing from this APK.</string>
+    <string name="vm_image_too_large">The Ubuntu disk image is too large.</string>
+    <string name="vm_boot_timeout">Ubuntu didn’t start its desktop in time.</string>
+    <string name="vm_qemu_exited">QEMU exited with code %1$s.</string>
+    <string name="vm_desktop">Ubuntu desktop</string>
+    <string name="vm_connecting_desktop">Connecting to the desktop…</string>
+    <string name="vm_desktop_unavailable">Couldn’t display the Ubuntu desktop.</string>
+    <string name="vm_reconnect">Reconnect desktop</string>
+    <string name="vm_show_bars">Show system bars</string>
+    <string name="vm_hide_bars">Hide system bars</string>
+    <string name="vm_minimize">Minimize app</string>
+    <string name="vm_cancel_startup">Cancel startup</string>
+    <string name="vm_shutdown_menu">Shut down Ubuntu…</string>
+    <string name="vm_shutdown_title">Shut down Ubuntu?</string>
+    <string name="vm_shutdown_message">Save any open work in Ubuntu before shutting down.</string>
+    <string name="vm_shutdown">Shut down</string>
+    <string name="cancel">Cancel</string>
+</resources>

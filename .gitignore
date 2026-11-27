@@ -1,0 +1,10 @@
+/.reference/
+/.gradle/
+/.idea/
+/.kotlin/
+/build/
+/app/build/
+/app/src/main/assets/runtime/
+/app/src/main/jniLibs/
+/local.properties
+*.iml

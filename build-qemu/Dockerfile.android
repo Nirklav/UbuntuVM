@@ -1,0 +1,31 @@
+FROM ubuntu:26.04 AS toolchain
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends build-essential ca-certificates curl \
+        gettext meson ninja-build pkg-config python3-venv unzip xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+RUN curl -fsSL --retry 3 https://dl.google.com/android/repository/android-ndk-r30-linux.zip -o /tmp/ndk.zip \
+    && echo '5107f898313790e449e87eee2183d9a20602dee9  /tmp/ndk.zip' | sha1sum -c - \
+    && unzip -q /tmp/ndk.zip -d /opt \
+    && rm /tmp/ndk.zip
+ENV PATH="/opt/android-ndk-r30/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
+
+FROM toolchain AS dependencies
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/*
+COPY android-aarch64.ini /opt/android-aarch64.ini
+COPY build-android-dependencies.sh /opt/build-android-dependencies.sh
+RUN sh /opt/build-android-dependencies.sh
+
+FROM dependencies AS qemu-source
+RUN curl -fsSL --retry 3 https://download.qemu.org/qemu-11.1.3.tar.xz -o /tmp/qemu.tar.xz \
+    && echo '5a8289c7940dc77d3873c81a6c29ba3afe1446fc9d36e77fa1658cdbecb84b22  /tmp/qemu.tar.xz' | sha256sum -c - \
+    && tar -xf /tmp/qemu.tar.xz -C /opt \
+    && rm /tmp/qemu.tar.xz
+
+FROM qemu-source AS binary
+COPY build-android-qemu.sh bionic-shm.patch launcher.c /opt/
+RUN sh /opt/build-android-qemu.sh
+
+FROM scratch AS artifact
+COPY --from=binary /out/ /
