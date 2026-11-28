@@ -24,7 +24,7 @@ RUN curl -fsSL --retry 3 https://download.qemu.org/qemu-11.1.3.tar.xz -o /tmp/qe
     && rm /tmp/qemu.tar.xz
 
 FROM qemu-source AS binary
-COPY build-android-qemu.sh bionic-shm.patch launcher.c /opt/
+COPY build-android-qemu.sh bionic-shm.patch vnc-refresh.patch launcher.c /opt/
 RUN sh /opt/build-android-qemu.sh
 
 FROM scratch AS artifact

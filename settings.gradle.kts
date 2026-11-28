@@ -16,3 +16,9 @@ dependencyResolutionManagement {
 
 rootProject.name = "UbuntuVM"
 include(":app")
+if (providers.gradleProperty("withUmlProbe").orNull == "true") {
+    include(":uml-probe")
+}
+if (providers.gradleProperty("withUmlProbe").orNull == "true") {
+    include(":uml-probe")
+}

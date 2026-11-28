@@ -12,7 +12,7 @@ Environment=XAUTHORITY=/run/ubuntuvm-display/Xauthority
 ExecStartPre=+/usr/bin/install -d -m 1777 -o root -g root /tmp/.X11-unix
 ExecStartPre=+/usr/bin/rm -f /tmp/.X0-lock /tmp/.X11-unix/X0
 ExecStartPre=/usr/local/libexec/ubuntuvm/display-auth.sh
-ExecStart=/usr/bin/Xtigervnc :0 -auth /run/ubuntuvm-display/Xauthority -nolisten tcp -geometry 1600x900 -depth 24 -interface 10.0.2.15 -rfbport 5900 -SecurityTypes None -AlwaysShared -AcceptSetDesktopSize
+ExecStart=+/usr/local/libexec/ubuntuvm/display.sh
 ExecStartPost=/usr/local/libexec/ubuntuvm/wait-display.sh
 StandardOutput=journal+console
 StandardError=journal+console

@@ -1,0 +1,46 @@
+diff --git a/arch/um/drivers/mconsole.h b/arch/um/drivers/mconsole.h
+--- a/arch/um/drivers/mconsole.h
++++ b/arch/um/drivers/mconsole.h
+@@ -76,6 +76,7 @@ extern int mconsole_reply(struct mc_request *req, const char *str, int err,
+ extern void mconsole_version(struct mc_request *req);
+ extern void mconsole_help(struct mc_request *req);
+ extern void mconsole_halt(struct mc_request *req);
++extern void mconsole_poweroff(struct mc_request *req);
+ extern void mconsole_reboot(struct mc_request *req);
+ extern void mconsole_config(struct mc_request *req);
+ extern void mconsole_remove(struct mc_request *req);
+diff --git a/arch/um/drivers/mconsole_kern.c b/arch/um/drivers/mconsole_kern.c
+--- a/arch/um/drivers/mconsole_kern.c
++++ b/arch/um/drivers/mconsole_kern.c
+@@ -176,6 +176,7 @@ out: ;
+     version - Get kernel version \n\
+     help - Print this message \n\
+     halt - Halt UML \n\
++    poweroff - Request orderly guest shutdown \n\
+     reboot - Reboot UML \n\
+     config <dev>=<config> - Add a new device to UML;  \n\
+ 	same syntax as command line \n\
+@@ -205,6 +206,12 @@ void mconsole_halt(struct mc_request *req)
+ 	machine_halt();
+ }
+ 
++void mconsole_poweroff(struct mc_request *req)
++{
++	mconsole_reply(req, "", 0, 0);
++	orderly_poweroff(false);
++}
++
+ void mconsole_reboot(struct mc_request *req)
+ {
+ 	mconsole_reply(req, "", 0, 0);
+diff --git a/arch/um/drivers/mconsole_user.c b/arch/um/drivers/mconsole_user.c
+--- a/arch/um/drivers/mconsole_user.c
++++ b/arch/um/drivers/mconsole_user.c
+@@ -21,6 +21,7 @@ static struct mconsole_command commands[] = {
+ 	 */
+ 	{ "version", mconsole_version, MCONSOLE_PROC },
+ 	{ "halt", mconsole_halt, MCONSOLE_PROC },
++	{ "poweroff", mconsole_poweroff, MCONSOLE_INTR },
+ 	{ "reboot", mconsole_reboot, MCONSOLE_PROC },
+ 	{ "config", mconsole_config, MCONSOLE_PROC },
+ 	{ "remove", mconsole_remove, MCONSOLE_PROC },

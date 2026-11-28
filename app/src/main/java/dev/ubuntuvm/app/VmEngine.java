@@ -9,7 +9,7 @@ interface VmEngine {
 
     void requestShutdown() throws IOException;
 
-    LocalSocket connectDesktop() throws IOException;
+    LocalSocket connectDesktop(boolean scanout) throws IOException;
 
     final class StartupException extends IOException {
         final int messageId;

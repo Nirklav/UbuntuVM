@@ -1,59 +1,47 @@
 package dev.ubuntuvm.app;
 
 import android.content.Context;
-import android.net.ConnectivityManager;
-import android.net.LinkProperties;
 import android.net.LocalSocket;
-import android.net.LocalSocketAddress;
-import android.os.Build;
 
 import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
-import java.io.DataInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
-import java.io.RandomAccessFile;
-import java.net.Inet4Address;
-import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
-import java.util.Arrays;
 import java.util.List;
-import java.util.stream.Collectors;
-import java.util.zip.GZIPInputStream;
 
 final class QemuEngine implements VmEngine {
-    private static final long DISK_SIZE = 4L * 1024 * 1024 * 1024;
     private final Context context;
     private final File directory;
 
     QemuEngine(Context context) {
         this.context = context;
-        directory = new File(context.getFilesDir(), "vm");
+        directory = GuestRuntime.diskDirectory(context);
     }
 
     @Override
     public Process start() throws IOException {
-        if (!Arrays.asList(Build.SUPPORTED_ABIS).contains("arm64-v8a")) {
-            throw new StartupException(R.string.vm_requires_arm64);
-        }
+        GuestRuntime.requireArm64();
         File nativeDirectory = new File(context.getApplicationInfo().nativeLibraryDir);
         File executable = new File(nativeDirectory, "libqemu-system-aarch64.so");
         File launcher = new File(nativeDirectory, "libubuntuvm-launcher.so");
         if (!executable.canExecute() || !launcher.canExecute()) {
             throw new StartupException(R.string.vm_runtime_missing);
         }
-        Files.createDirectories(directory.toPath());
+        GuestRuntime.prepareDisk(context);
         install("kernel");
         install("initrd");
-        installDisk();
+        Files.createDirectories(directory.toPath().resolve("keymaps"));
+        install("keymaps/en-us");
         Files.deleteIfExists(new File(directory, "qmp.sock").toPath());
         Files.deleteIfExists(new File(directory, "desktop.sock").toPath());
+        Files.deleteIfExists(new File(directory, "scanout.sock").toPath());
 
         ProcessBuilder builder = new ProcessBuilder(List.of(
                 launcher.getAbsolutePath(),
@@ -64,6 +52,9 @@ final class QemuEngine implements VmEngine {
                 "-smp", "2",
                 "-m", "2048",
                 "-display", "none",
+                "-L", ".",
+                "-device", "virtio-gpu-pci,xres=1600,yres=900",
+                "-vnc", "unix:scanout.sock",
                 "-nodefaults",
                 "-serial", "stdio",
                 "-monitor", "none",
@@ -71,7 +62,7 @@ final class QemuEngine implements VmEngine {
                 "-kernel", "kernel",
                 "-initrd", "initrd",
                 "-append", kernelCommandLine(),
-                "-drive", "file=system.img,format=raw,if=none,id=system",
+                "-drive", "file=system.img,format=raw,if=none,id=system,file.locking=on",
                 "-device", "virtio-blk-pci,drive=system",
                 "-netdev", "user,id=net,restrict=off,hostfwd=unix:"
                         + new File(directory, "desktop.sock").getAbsolutePath() + "-:5900",
@@ -85,21 +76,8 @@ final class QemuEngine implements VmEngine {
     }
 
     private String kernelCommandLine() {
-        String commandLine = "root=/dev/vda rw rootwait console=ttyAMA0 systemd.clock-usec="
-                + System.currentTimeMillis() * 1000L;
-        ConnectivityManager connectivity = context.getSystemService(ConnectivityManager.class);
-        if (connectivity == null) return commandLine;
-        LinkProperties link = connectivity.getLinkProperties(connectivity.getActiveNetwork());
-        if (link == null) return commandLine;
-        String dns = link.getDnsServers().stream()
-                .filter(address -> address instanceof Inet4Address
-                        && !address.isLoopbackAddress() && !address.isAnyLocalAddress())
-                .map(InetAddress::getHostAddress)
-                .distinct()
-                .limit(3)
-                .collect(Collectors.joining(","));
-        // The installed Ubuntu image reads this parameter during networking setup.
-        return dns.isEmpty() ? commandLine : commandLine + " podroid.dns=" + dns;
+        return "root=/dev/vda rw rootwait console=ttyAMA0 ubuntuvm.display=virtio-gpu "
+                + String.join(" ", GuestRuntime.bootParameters(context));
     }
 
     private void install(String name) throws IOException {
@@ -114,38 +92,9 @@ final class QemuEngine implements VmEngine {
         }
     }
 
-    private void installDisk() throws IOException {
-        File file = new File(directory, "system.img");
-        if (file.exists()) return;
-        File temporary = new File(directory, "system.img.part");
-        try (DataInputStream source = new DataInputStream(
-                new GZIPInputStream(context.getAssets().open("runtime/system.imgz")));
-             RandomAccessFile disk = new RandomAccessFile(temporary, "rw")) {
-            disk.setLength(0);
-            byte[] buffer = new byte[64 * 1024];
-            long position = 0;
-            while (position < DISK_SIZE) {
-                int count = (int) Math.min(buffer.length, DISK_SIZE - position);
-                source.readFully(buffer, 0, count);
-                int first = 0;
-                while (first < count && buffer[first] == 0) first++;
-                if (first < count) disk.write(buffer, 0, count);
-                else disk.seek(position + count);
-                position += count;
-            }
-            if (source.read() != -1) throw new StartupException(R.string.vm_image_too_large);
-            disk.setLength(position);
-            disk.getFD().sync();
-        } catch (IOException error) {
-            Files.deleteIfExists(temporary.toPath());
-            throw error;
-        }
-        Files.move(temporary.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE);
-    }
-
     @Override
-    public LocalSocket connectDesktop() throws IOException {
-        return connect("desktop.sock");
+    public LocalSocket connectDesktop(boolean scanout) throws IOException {
+        return connect(scanout ? "scanout.sock" : "desktop.sock");
     }
 
     @Override
@@ -161,15 +110,7 @@ final class QemuEngine implements VmEngine {
     }
 
     private LocalSocket connect(String name) throws IOException {
-        LocalSocket socket = new LocalSocket();
-        try {
-            socket.connect(new LocalSocketAddress(
-                    new File(directory, name).getAbsolutePath(), LocalSocketAddress.Namespace.FILESYSTEM));
-            return socket;
-        } catch (IOException error) {
-            socket.close();
-            throw error;
-        }
+        return GuestRuntime.connect(new File(directory, name));
     }
 
     private static void execute(LocalSocket socket, BufferedReader input, String command)

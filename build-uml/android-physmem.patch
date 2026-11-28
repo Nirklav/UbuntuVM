@@ -1,0 +1,29 @@
+# Adapted from ExTV/Podroid v1.3.0, build-uml/kernel/memfd-physmem.patch.
+# Copyright (C) 2024-2026 Podroid contributors
+# SPDX-License-Identifier: GPL-2.0-only
+--- a/arch/um/os-Linux/mem.c
++++ b/arch/um/os-Linux/mem.c
+@@ -13,6 +13,7 @@
+ #include <sys/stat.h>
+ #include <sys/mman.h>
+ #include <sys/vfs.h>
++#include <sys/syscall.h>
+ #include <linux/magic.h>
+ #include <init.h>
+ #include <kern_util.h>
+@@ -185,6 +186,15 @@ static int __init create_tmp_file(unsigned long long len)
+ 	int fd, err;
+ 	char zero;
+ 
++#ifdef __ANDROID__
++	fd = syscall(__NR_memfd_create, "ubuntuvm-uml-ram", 1 /* MFD_CLOEXEC */);
++	if (fd < 0 || ftruncate(fd, len) < 0) {
++		perror("UML guest RAM");
++		exit(1);
++	}
++	return fd;
++#endif
++
+ 	fd = make_tempfile(TEMPNAME_TEMPLATE);
+ 	if (fd < 0)
+ 		exit(1);

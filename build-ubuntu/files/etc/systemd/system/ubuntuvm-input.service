@@ -1,0 +1,13 @@
+[Unit]
+Description=UbuntuVM X11 input bridge
+ConditionKernelCommandLine=ubuntuvm.display=virtio-gpu
+BindsTo=ubuntuvm-display.service
+After=ubuntuvm-display.service
+PartOf=ubuntuvm-desktop.service
+
+[Service]
+User=ubuntu
+Environment=DISPLAY=:0 XAUTHORITY=/run/ubuntuvm-display/Xauthority
+ExecStart=/usr/bin/X0tigervnc -interface 10.0.2.15 -rfbport 5900 -SecurityTypes None -AlwaysShared -AcceptSetDesktopSize=0 -Desktop=UbuntuVM-virtio-gpu-input
+ExecStartPost=/usr/local/libexec/ubuntuvm/wait-input.sh
+TimeoutStartSec=15

@@ -1,7 +1,7 @@
 [Unit]
 Description=UbuntuVM Xfce desktop
-Requires=ubuntuvm-display.service
-After=ubuntuvm-display.service
+Requires=ubuntuvm-display.service ubuntuvm-input.service
+After=ubuntuvm-display.service ubuntuvm-input.service
 
 [Service]
 User=ubuntu

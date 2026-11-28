@@ -5,6 +5,7 @@ import android.app.AlertDialog;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.content.ServiceConnection;
+import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.Insets;
@@ -25,22 +26,27 @@ import android.widget.FrameLayout;
 import android.widget.ImageButton;
 import android.widget.LinearLayout;
 import android.widget.PopupMenu;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
 public final class MainActivity extends Activity {
     private static final String IMMERSIVE = "immersive";
+    private static final String BACKEND = "backend";
     private VmService.Connection vm;
     private VmService.Phase phase;
     private DesktopView desktop;
     private ScrollView statePanel;
     private TextView status;
+    private RadioGroup backendChoices;
     private Button stateAction;
     private ImageButton controls;
     private PopupMenu menu;
     private AlertDialog shutdownDialog;
     private boolean bound;
     private boolean immersive = true;
+    private VmBackend backend = VmBackend.QEMU;
 
     private final ServiceConnection connection = new ServiceConnection() {
         @Override
@@ -67,7 +73,7 @@ public final class MainActivity extends Activity {
         layout.setBackgroundColor(0xff100f11);
         layout.setOnApplyWindowInsetsListener((view, insets) -> {
             Insets safe = insets.getInsets(WindowInsets.Type.systemBars()
-                    | WindowInsets.Type.displayCutout());
+                    | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
             view.setPadding(safe.left, safe.top, safe.right, safe.bottom);
             return insets;
         });
@@ -106,12 +112,38 @@ public final class MainActivity extends Activity {
         status.setMaxWidth(dp(480));
         status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         content.addView(status, new LinearLayout.LayoutParams(-2, -2));
+        backendChoices = createBackendChoices();
+        content.addView(backendChoices, new LinearLayout.LayoutParams(-2, -2));
         stateAction = new Button(this);
         LinearLayout.LayoutParams action = new LinearLayout.LayoutParams(-2, -2);
         action.topMargin = dp(8);
         content.addView(stateAction, action);
         statePanel.addView(content);
         return statePanel;
+    }
+
+    private RadioGroup createBackendChoices() {
+        RadioGroup choices = new RadioGroup(this);
+        RadioButton qemu = backendButton(R.string.vm_backend_qemu);
+        RadioButton uml = backendButton(R.string.vm_backend_uml);
+        choices.addView(qemu);
+        choices.addView(uml);
+        SharedPreferences preferences = getPreferences(MODE_PRIVATE);
+        backend = VmBackend.fromName(preferences.getString(BACKEND, null));
+        choices.check(backend == VmBackend.UML ? uml.getId() : qemu.getId());
+        choices.setOnCheckedChangeListener((group, id) -> {
+            backend = id == uml.getId() ? VmBackend.UML : VmBackend.QEMU;
+            preferences.edit().putString(BACKEND, backend.name()).apply();
+        });
+        return choices;
+    }
+
+    private RadioButton backendButton(int label) {
+        RadioButton button = new RadioButton(this);
+        button.setId(View.generateViewId());
+        button.setText(label);
+        button.setMinHeight(dp(48));
+        return button;
     }
 
     private RippleDrawable controlBackground() {
@@ -183,17 +215,24 @@ public final class MainActivity extends Activity {
             return;
         }
         switch (state.phase()) {
-            case IDLE -> showStatus(null, R.string.vm_start, this::startGuest);
+            case IDLE -> showLaunch(null);
             case STARTING -> showStatus(state.detail(), 0, null);
             case READY -> openDesktop();
             case STOPPING -> showStatus(getText(R.string.vm_stopping), 0, null);
-            case ERROR -> showStatus(state.detail(), R.string.vm_start, this::startGuest);
+            case ERROR -> showLaunch(state.detail());
         }
     }
 
+    private void showLaunch(CharSequence detail) {
+        showStatus(detail, R.string.vm_start, this::startGuest);
+        if (BuildConfig.HAS_UML) backendChoices.setVisibility(View.VISIBLE);
+    }
+
     private void showStatus(CharSequence text, int actionLabel, Runnable action) {
+        setKeyboardVisible(false);
         status.setText(text);
         status.setVisibility(text == null || text.length() == 0 ? View.GONE : View.VISIBLE);
+        backendChoices.setVisibility(View.GONE);
         stateAction.setVisibility(action == null ? View.GONE : View.VISIBLE);
         stateAction.setOnClickListener(action == null ? null : view -> action.run());
         if (action != null) stateAction.setText(actionLabel);
@@ -202,16 +241,16 @@ public final class MainActivity extends Activity {
     }
 
     private void startGuest() {
-        if (vm == null) return;
+        if (vm == null || (phase != VmService.Phase.IDLE && phase != VmService.Phase.ERROR)) return;
         showStatus(getText(R.string.vm_starting), 0, null);
-        startForegroundService(new Intent(this, VmService.class));
+        startForegroundService(VmService.startIntent(this, backend));
     }
 
     private void openDesktop() {
         if (vm == null || phase != VmService.Phase.READY) return;
         desktop.disconnect();
         showStatus(getText(R.string.vm_connecting_desktop), 0, null);
-        desktop.connect(vm::connectDesktop, () -> {
+        desktop.connect(vm.desktopConnector(), () -> {
             statePanel.setVisibility(View.GONE);
             focusDesktop();
         }, () -> showStatus(getText(R.string.vm_desktop_unavailable),
@@ -223,6 +262,12 @@ public final class MainActivity extends Activity {
         PopupMenu popup = new PopupMenu(this, controls, Gravity.END);
         Menu items = popup.getMenu();
         if (phase == VmService.Phase.READY) {
+            if (statePanel.getVisibility() == View.GONE) {
+                WindowInsets insets = desktop.getRootWindowInsets();
+                boolean keyboardVisible = insets != null && insets.isVisible(WindowInsets.Type.ime());
+                addAction(items, keyboardVisible ? R.string.vm_hide_keyboard : R.string.vm_show_keyboard,
+                        () -> desktop.post(() -> setKeyboardVisible(!keyboardVisible)));
+            }
             if (!isInMultiWindowMode()) {
                 addAction(items, immersive ? R.string.vm_show_bars : R.string.vm_hide_bars, () -> {
                     immersive = !immersive;
@@ -263,9 +308,16 @@ public final class MainActivity extends Activity {
         shutdownDialog.show();
     }
 
-    private void focusDesktop() {
-        if (phase == VmService.Phase.READY && statePanel.getVisibility() == View.GONE
-                && menu == null && shutdownDialog == null) desktop.requestFocus();
+    private boolean focusDesktop() {
+        return phase == VmService.Phase.READY && statePanel.getVisibility() == View.GONE
+                && menu == null && shutdownDialog == null && desktop.requestFocus();
+    }
+
+    private void setKeyboardVisible(boolean visible) {
+        WindowInsetsController controller = desktop.getWindowInsetsController();
+        if (controller == null) return;
+        if (!visible) controller.hide(WindowInsets.Type.ime());
+        else if (focusDesktop()) controller.show(WindowInsets.Type.ime());
     }
 
     private static void addAction(Menu menu, int label, Runnable action) {

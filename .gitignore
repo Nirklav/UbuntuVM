@@ -4,6 +4,8 @@
 /.kotlin/
 /build/
 /app/build/
+/uml-probe/build/
+/uml-probe/build/
 /app/src/main/assets/runtime/
 /app/src/main/jniLibs/
 /local.properties

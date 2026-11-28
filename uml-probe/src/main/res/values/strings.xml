@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">UbuntuVM UML Probe</string>
+    <string name="probe_idle">Test ARM64 User-Mode Linux on this device.</string>
+    <string name="probe_run">Run UML probe</string>
+    <string name="probe_running">Booting the UML test kernel…</string>
+    <string name="probe_passed">UML boot, fork, exec, and shutdown succeeded.</string>
+    <string name="probe_failed">The UML probe failed with exit code %1$s.</string>
+    <string name="probe_timed_out">The UML probe timed out.</string>
+    <string name="probe_launch_error">Couldn’t start the UML probe.</string>
+</resources>

@@ -6,7 +6,6 @@ import android.graphics.Paint;
 import android.graphics.RectF;
 import android.net.LocalSocket;
 import android.util.Log;
-import android.view.PointerIcon;
 
 import java.io.BufferedInputStream;
 import java.io.DataInputStream;
@@ -22,27 +21,36 @@ import java.util.function.Consumer;
 
 final class RfbSession implements AutoCloseable {
     private static final byte[] VERSION = "RFB 003.008\n".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] INPUT_SERVER = "UbuntuVM-virtio-gpu-input".getBytes(StandardCharsets.US_ASCII);
+    private static final int MAX_DIMENSION = 4096;
+    private static final int ROWS_PER_COPY = 16;
     private static final int MAX_CURSOR_SIZE = 512;
+    private static final int MAX_DELETE_KEYS = 4096;
     private final Object pixelsLock = new Object();
     private final ThreadPoolExecutor inputThread = new ThreadPoolExecutor(
             1, 1, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(256));
     private final Runnable invalidate;
     private final Runnable disconnected;
-    private final Consumer<PointerIcon> cursorChanged;
+    private final Consumer<Cursor> cursorChanged;
     private volatile LocalSocket socket;
+    private volatile LocalSocket scanoutSocket;
     private volatile DataOutputStream output;
     private volatile boolean closed;
     private Bitmap pixels;
 
-    RfbSession(Runnable invalidate, Runnable disconnected, Consumer<PointerIcon> cursorChanged) {
+    RfbSession(Runnable invalidate, Runnable disconnected, Consumer<Cursor> cursorChanged) {
         this.invalidate = invalidate;
         this.disconnected = disconnected;
         this.cursorChanged = cursorChanged;
     }
 
+    record Cursor(Bitmap bitmap, int hotspotX, int hotspotY) {}
+
+    private record DesktopInfo(int width, int height, boolean inputOnly) {}
+
     @FunctionalInterface
     interface Connector {
-        LocalSocket open() throws IOException;
+        LocalSocket open(boolean scanout) throws IOException;
     }
 
     @FunctionalInterface
@@ -55,35 +63,27 @@ final class RfbSession implements AutoCloseable {
     }
 
     private void read(Connector connector, Runnable firstFrame) {
-        try (LocalSocket connection = connector.open()) {
+        try (LocalSocket connection = connector.open(false)) {
             socket = connection;
             if (closed) return;
             connection.setSoTimeout(5000);
             DataInputStream input = new DataInputStream(new BufferedInputStream(connection.getInputStream()));
             DataOutputStream stream = new DataOutputStream(connection.getOutputStream());
-            int[] size = handshake(input, stream);
-            int width = size[0];
-            int height = size[1];
-            synchronized (pixelsLock) {
-                pixels = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
-            }
-            RfbMessages.configureFramebuffer(stream);
-            RfbMessages.requestUpdate(stream, width, height, false);
-            output = stream;
-            int[] row = new int[width];
-            byte[] wire = new byte[width * 4];
-            while (!closed) {
-                if (readUpdate(input, width, height, row, wire)) {
-                    if (firstFrame != null) {
-                        connection.setSoTimeout(0);
-                        firstFrame.run();
-                        firstFrame = null;
-                    }
-                    invalidate.run();
+            DesktopInfo desktop = handshake(input, stream);
+            if (desktop.inputOnly()) {
+                try (LocalSocket scanout = connector.open(true)) {
+                    scanoutSocket = scanout;
+                    if (closed) return;
+                    scanout.setSoTimeout(5000);
+                    DataInputStream displayInput =
+                            new DataInputStream(new BufferedInputStream(scanout.getInputStream()));
+                    DataOutputStream displayOutput = new DataOutputStream(scanout.getOutputStream());
+                    DesktopInfo display = handshake(displayInput, displayOutput);
+                    cursorChanged.accept(null);
+                    readFrames(scanout, displayInput, displayOutput, stream, display, firstFrame);
                 }
-                synchronized (stream) {
-                    RfbMessages.requestUpdate(stream, width, height, true);
-                }
+            } else {
+                readFrames(connection, input, stream, stream, desktop, firstFrame);
             }
         } catch (IOException error) {
             if (!closed) {
@@ -95,7 +95,38 @@ final class RfbSession implements AutoCloseable {
         }
     }
 
-    private static int[] handshake(DataInputStream input, DataOutputStream stream) throws IOException {
+    private void readFrames(LocalSocket connection, DataInputStream input, DataOutputStream stream,
+                            DataOutputStream inputEvents, DesktopInfo desktop, Runnable firstFrame)
+            throws IOException {
+        replaceFramebuffer(desktop.width(), desktop.height());
+        RfbMessages.configureFramebuffer(stream);
+        RfbMessages.requestUpdate(stream, desktop.width(), desktop.height(), false);
+        output = inputEvents;
+        int[] colors = new int[MAX_DIMENSION * ROWS_PER_COPY];
+        byte[] wire = new byte[colors.length * 4];
+        while (!closed) {
+            Bitmap previous = pixels;
+            if (readUpdate(input, colors, wire)) {
+                if (firstFrame != null) {
+                    connection.setSoTimeout(0);
+                    firstFrame.run();
+                    firstFrame = null;
+                }
+                invalidate.run();
+            }
+            synchronized (stream) {
+                RfbMessages.requestUpdate(stream, pixels.getWidth(), pixels.getHeight(), pixels == previous);
+            }
+        }
+    }
+
+    private void replaceFramebuffer(int width, int height) {
+        synchronized (pixelsLock) {
+            pixels = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        }
+    }
+
+    private static DesktopInfo handshake(DataInputStream input, DataOutputStream stream) throws IOException {
         byte[] version = new byte[VERSION.length];
         input.readFully(version);
         if (!Arrays.equals(version, VERSION)) throw new IOException("Unsupported RFB version.");
@@ -110,16 +141,26 @@ final class RfbSession implements AutoCloseable {
         stream.writeByte(1);
         int width = input.readUnsignedShort();
         int height = input.readUnsignedShort();
-        if (width == 0 || height == 0 || width > 4096 || height > 4096
+        checkDimensions(width, height);
+        skip(input, 16);
+        int nameLength = input.readInt();
+        if (nameLength == INPUT_SERVER.length) {
+            byte[] name = new byte[nameLength];
+            input.readFully(name);
+            return new DesktopInfo(width, height, Arrays.equals(name, INPUT_SERVER));
+        }
+        skip(input, nameLength);
+        return new DesktopInfo(width, height, false);
+    }
+
+    private static void checkDimensions(int width, int height) throws IOException {
+        if (width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION
                 || width * height > 8_294_400) {
             throw new IOException("Unsupported desktop dimensions.");
         }
-        skip(input, 16);
-        skip(input, input.readInt());
-        return new int[]{width, height};
     }
 
-    private boolean readUpdate(DataInputStream input, int width, int height, int[] row, byte[] wire)
+    private boolean readUpdate(DataInputStream input, int[] colors, byte[] wire)
             throws IOException {
         int type;
         while ((type = input.readUnsignedByte()) != 0) {
@@ -133,29 +174,38 @@ final class RfbSession implements AutoCloseable {
         if (count > 4096) throw new IOException("Too many RFB rectangles.");
         boolean updated = false;
         boolean cursorUpdated = false;
-        PointerIcon cursor = null;
+        Cursor cursor = null;
         for (int rectangle = 0; rectangle < count; rectangle++) {
             int x = input.readUnsignedShort();
             int y = input.readUnsignedShort();
             int w = input.readUnsignedShort();
             int h = input.readUnsignedShort();
             int encoding = input.readInt();
+            if (encoding == RfbMessages.DESKTOP_SIZE) {
+                checkDimensions(w, h);
+                replaceFramebuffer(w, h);
+                updated = false;
+                continue;
+            }
             if (encoding == RfbMessages.CURSOR) {
                 cursor = readCursor(input, x, y, w, h);
                 cursorUpdated = true;
                 continue;
             }
-            if (encoding != RfbMessages.RAW || w == 0 || h == 0 || x + w > width || y + h > height) {
+            if (encoding != RfbMessages.RAW || w == 0 || h == 0
+                    || x + w > pixels.getWidth() || y + h > pixels.getHeight()) {
                 throw new IOException("Invalid RFB rectangle.");
             }
             updated = true;
-            for (int offset = 0; offset < h; offset++) {
-                input.readFully(wire, 0, w * 4);
-                for (int column = 0; column < w; column++) {
-                    row[column] = readPixel(wire, column * 4);
+            for (int offset = 0; offset < h; offset += ROWS_PER_COPY) {
+                int rows = Math.min(ROWS_PER_COPY, h - offset);
+                int pixelCount = w * rows;
+                input.readFully(wire, 0, pixelCount * 4);
+                for (int pixel = 0; pixel < pixelCount; pixel++) {
+                    colors[pixel] = readPixel(wire, pixel * 4);
                 }
                 synchronized (pixelsLock) {
-                    pixels.setPixels(row, 0, w, x, y + offset, w, 1);
+                    pixels.setPixels(colors, 0, w, x, y + offset, w, rows);
                 }
             }
         }
@@ -163,9 +213,9 @@ final class RfbSession implements AutoCloseable {
         return updated;
     }
 
-    private static PointerIcon readCursor(DataInputStream input, int x, int y, int width, int height)
+    private static Cursor readCursor(DataInputStream input, int x, int y, int width, int height)
             throws IOException {
-        // TigerVNC sends an empty shape when it draws the cursor into the frame.
+        // An empty shape means the server draws the cursor into the frame.
         if (width == 0 || height == 0) return null;
         if (width > MAX_CURSOR_SIZE || height > MAX_CURSOR_SIZE || x >= width || y >= height) {
             throw new IOException("Invalid RFB cursor dimensions or hotspot.");
@@ -185,7 +235,7 @@ final class RfbSession implements AutoCloseable {
             }
         }
         Bitmap cursor = Bitmap.createBitmap(colors, width, height, Bitmap.Config.ARGB_8888);
-        return PointerIcon.create(cursor, x, y);
+        return new Cursor(cursor, x, y);
     }
 
     private static int readPixel(byte[] wire, int offset) {
@@ -221,6 +271,22 @@ final class RfbSession implements AutoCloseable {
         send(out -> RfbMessages.key(out, keysym, pressed));
     }
 
+    void typeText(String text) {
+        if (!text.isEmpty()) send(out -> RfbMessages.typeText(out, text));
+    }
+
+    void deleteText(int before, int after) {
+        if (before == 0 && after == 0) return;
+        send(out -> {
+            for (int i = 0; i < Math.min(before, MAX_DELETE_KEYS); i++) {
+                RfbMessages.stroke(out, RfbMessages.BACKSPACE);
+            }
+            for (int i = 0; i < Math.min(after, MAX_DELETE_KEYS); i++) {
+                RfbMessages.stroke(out, RfbMessages.DELETE);
+            }
+        });
+    }
+
     void pointer(float relativeX, float relativeY, int buttons, int wheel) {
         int width;
         int height;
@@ -247,11 +313,11 @@ final class RfbSession implements AutoCloseable {
                         message.write(stream);
                     }
                 } catch (IOException error) {
-                    closeSocket();
+                    closeSockets();
                 }
             });
         } catch (RejectedExecutionException full) {
-            closeSocket();
+            closeSockets();
         }
     }
 
@@ -259,11 +325,15 @@ final class RfbSession implements AutoCloseable {
     public void close() {
         closed = true;
         inputThread.shutdownNow();
-        closeSocket();
+        closeSockets();
     }
 
-    private void closeSocket() {
-        LocalSocket current = socket;
+    private void closeSockets() {
+        closeSocket(socket);
+        closeSocket(scanoutSocket);
+    }
+
+    private static void closeSocket(LocalSocket current) {
         if (current != null) {
             try {
                 current.close();

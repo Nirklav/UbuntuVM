@@ -17,6 +17,8 @@ unpack https://github.com/libffi/libffi/releases/download/v3.5.2/libffi-3.5.2.ta
     f3a3082a23b37c293a4fcd1053147b371f2ff91fa7ea1b2a52e335676bac82dc
 unpack https://download.gnome.org/sources/glib/2.88/glib-2.88.4.tar.xz \
     25fd169f3b2f91fe2391ad297883ce0fcf30c69fc789ffd1c9672d1332b1c5a8
+unpack https://www.cairographics.org/releases/pixman-0.46.4.tar.gz \
+    d09c44ebc3bd5bee7021c79f922fe8fb2fb57f7320f55e97ff9914d2346a591c
 mkdir -p glib-2.88.4/subprojects/packagecache
 curl -fsSL --retry 3 https://codeload.github.com/frida/proxy-libintl/tar.gz/refs/tags/0.5 \
     -o glib-2.88.4/subprojects/packagecache/proxy-libintl-0.5.tar.gz
@@ -42,6 +44,7 @@ build_meson() {
 
 build_meson glib-2.88.4 -Dtests=false -Dintrospection=disabled -Dnls=disabled \
     -Dselinux=disabled -Dlibmount=disabled -Dsysprof=disabled -Dlibelf=disabled
+build_meson pixman-0.46.4 -Dtests=disabled -Ddemos=disabled
 
 git init -q slirp
 git -C slirp fetch -q --depth 1 https://qemu.googlesource.com/libslirp \

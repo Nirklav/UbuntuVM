@@ -11,6 +11,11 @@ import java.io.IOException;
 final class RfbMessages {
     static final int RAW = 0;
     static final int CURSOR = -239;
+    static final int DESKTOP_SIZE = -223;
+    static final int BACKSPACE = 0xff08;
+    static final int TAB = 0xff09;
+    static final int RETURN = 0xff0d;
+    static final int DELETE = 0xffff;
 
     private RfbMessages() {}
 
@@ -21,9 +26,10 @@ final class RfbMessages {
         });
         output.writeByte(2);
         output.writeByte(0);
-        output.writeShort(2);
+        output.writeShort(3);
         output.writeInt(RAW);
         output.writeInt(CURSOR);
+        output.writeInt(DESKTOP_SIZE);
     }
 
     static void requestUpdate(DataOutputStream output, int width, int height, boolean incremental)
@@ -40,6 +46,29 @@ final class RfbMessages {
         output.writeBoolean(pressed);
         output.writeShort(0);
         output.writeInt(keysym);
+    }
+
+    static int characterKeysym(int codePoint) {
+        return codePoint <= 255 ? codePoint : 0x01000000 | codePoint;
+    }
+
+    static void typeText(DataOutputStream output, String text) throws IOException {
+        for (int index = 0; index < text.length();) {
+            int codePoint = text.codePointAt(index);
+            index += Character.charCount(codePoint);
+            if (codePoint == '\r' && index < text.length() && text.charAt(index) == '\n') continue;
+            int keysym = switch (codePoint) {
+                case '\n', '\r' -> RETURN;
+                case '\t' -> TAB;
+                default -> Character.isISOControl(codePoint) ? 0 : characterKeysym(codePoint);
+            };
+            if (keysym != 0) stroke(output, keysym);
+        }
+    }
+
+    static void stroke(DataOutputStream output, int keysym) throws IOException {
+        key(output, keysym, true);
+        key(output, keysym, false);
     }
 
     static void pointer(DataOutputStream output, int x, int y, int mask) throws IOException {

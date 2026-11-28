@@ -5,6 +5,7 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.Context;
 import android.content.Intent;
 import android.net.LocalSocket;
 import android.os.Binder;
@@ -24,25 +25,36 @@ import java.util.function.Consumer;
 
 public final class VmService extends Service {
     private static final String CHANNEL = "vm";
+    private static final String EXTRA_BACKEND = "dev.ubuntuvm.app.backend";
     private static final int NOTIFICATION = 1;
     private static final long BOOT_TIMEOUT_MS = 180_000;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Connection binder = new Connection();
-    private VmEngine engine;
     private Consumer<State> observer;
     private State state = new State(Phase.IDLE, "");
-    private Run active;
+    private volatile Run active;
 
     public enum Phase { IDLE, STARTING, READY, STOPPING, ERROR }
 
     public record State(Phase phase, String detail) {}
 
     private static final class Run {
+        final VmBackend backend;
+        final VmEngine engine;
         final CompletableFuture<Process> process = new CompletableFuture<>();
         final CompletableFuture<Void> stopFinished = new CompletableFuture<>();
         volatile boolean stopping;
         volatile String console = "";
         String stopReason = "";
+
+        Run(VmBackend backend, VmEngine engine) {
+            this.backend = backend;
+            this.engine = engine;
+        }
+    }
+
+    static Intent startIntent(Context context, VmBackend backend) {
+        return new Intent(context, VmService.class).putExtra(EXTRA_BACKEND, backend.name());
     }
 
     public final class Connection extends Binder {
@@ -51,8 +63,17 @@ public final class VmService extends Service {
             if (listener != null) listener.accept(state);
         }
 
-        LocalSocket connectDesktop() throws IOException {
-            return engine.connectDesktop();
+        RfbSession.Connector desktopConnector() {
+            Run run = active;
+            return scanout -> {
+                if (run == null || active != run || run.stopping) {
+                    throw new IOException("Ubuntu is no longer running.");
+                }
+                LocalSocket socket = run.engine.connectDesktop(scanout);
+                if (active == run && !run.stopping) return socket;
+                socket.close();
+                throw new IOException("Ubuntu stopped while connecting to the desktop.");
+            };
         }
 
         void stopGuest() {
@@ -63,7 +84,6 @@ public final class VmService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
-        engine = new QemuEngine(getApplicationContext());
         getSystemService(NotificationManager.class).createNotificationChannel(
                 new NotificationChannel(CHANNEL, getText(R.string.vm_notification_channel),
                         NotificationManager.IMPORTANCE_LOW));
@@ -77,7 +97,8 @@ public final class VmService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (active == null) {
-            Run run = new Run();
+            VmBackend backend = VmBackend.fromName(intent == null ? null : intent.getStringExtra(EXTRA_BACKEND));
+            Run run = new Run(backend, backend.create(getApplicationContext()));
             active = run;
             publish(Phase.STARTING, getString(R.string.vm_preparing_disk));
             startForeground(NOTIFICATION, notification(R.string.vm_notification_starting));
@@ -97,7 +118,7 @@ public final class VmService extends Service {
         boolean ready = false;
         Process process = null;
         try {
-            process = engine.start();
+            process = run.engine.start();
             run.process.complete(process);
             main.post(() -> {
                 if (active == run && !run.stopping) {
@@ -129,7 +150,7 @@ public final class VmService extends Service {
             }
             int exit = process.waitFor();
             if (exit != 0 || !ready) {
-                failure = getString(R.string.vm_qemu_exited, Integer.toString(exit));
+                failure = getString(R.string.vm_engine_exited, run.backend.name(), Integer.toString(exit));
                 Log.w("UbuntuVM", failure + " Last console line: " + run.console);
             }
         } catch (IOException | InterruptedException error) {
@@ -179,7 +200,7 @@ public final class VmService extends Service {
             Process process = run.process.get();
             if (!process.isAlive()) return;
             try {
-                engine.requestShutdown();
+                run.engine.requestShutdown();
                 if (process.waitFor(20, TimeUnit.SECONDS)) return;
             } catch (IOException ignored) {
                 // The monitor may not be available during early boot.
@@ -205,7 +226,7 @@ public final class VmService extends Service {
                 new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
         return new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(android.R.drawable.ic_dialog_info)
-                .setContentTitle(getText(R.string.app_name))
+                .setContentTitle(getApplicationInfo().loadLabel(getPackageManager()))
                 .setContentText(getText(text))
                 .setContentIntent(activity)
                 .setOngoing(true)

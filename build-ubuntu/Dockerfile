@@ -3,13 +3,14 @@ FROM ubuntu:24.04 AS guest
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         ca-certificates dbus-x11 iproute2 sudo systemd systemd-sysv udev \
-        fonts-dejavu-core tigervnc-standalone-server util-linux x11-utils xauth xfce4 xfce4-terminal \
+        fonts-dejavu-core tigervnc-scraping-server tigervnc-standalone-server util-linux \
+        x11-utils xauth xfce4 xfce4-terminal xserver-xorg-core \
     && rm -rf /var/lib/apt/lists/*
 
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         dbus busybox-initramfs initramfs-tools linux-image-virtual \
-    && printf 'virtio_pci\nvirtio_blk\nvirtio_net\next4\n' >> /etc/initramfs-tools/modules \
+    && printf 'virtio_pci\nvirtio_blk\nvirtio_net\nvirtio_gpu\next4\n' >> /etc/initramfs-tools/modules \
     && printf 'RESUME=none\n' > /etc/initramfs-tools/conf.d/resume \
     && update-initramfs -u \
     && rm -rf /var/lib/apt/lists/*

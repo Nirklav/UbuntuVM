@@ -1,0 +1,183 @@
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+static void prepare_child(pid_t parent, int fd)
+{
+    sigset_t signals;
+    sigemptyset(&signals);
+    int input = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (setpgid(0, 0) < 0 || sigprocmask(SIG_SETMASK, &signals, NULL) < 0 ||
+            prctl(PR_SET_PDEATHSIG, SIGKILL) < 0 || getppid() != parent ||
+            fcntl(fd, F_SETFD, 0) < 0 || input < 0 || dup2(input, STDIN_FILENO) < 0) {
+        perror("UML child setup");
+        _exit(127);
+    }
+    if (input != STDIN_FILENO) close(input);
+}
+
+static int64_t milliseconds(void)
+{
+    struct timespec time;
+    clock_gettime(CLOCK_MONOTONIC, &time);
+    return (int64_t)time.tv_sec * 1000 + time.tv_nsec / 1000000;
+}
+
+/* Ask the guest to run its normal shutdown on the private mconsole socket. */
+static int request_poweroff(void)
+{
+    const struct sockaddr_un address = { .sun_family = AF_UNIX, .sun_path = "guest/mconsole" };
+    const struct {
+        uint32_t magic, version, length;
+        char command[512];
+    } request = { 0xcafebabe, 2, sizeof("poweroff") - 1, "poweroff" };
+    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0)
+        return 0;
+    ssize_t sent = sendto(fd, &request, sizeof(request), 0,
+            (const struct sockaddr *)&address, sizeof(address));
+    close(fd);
+    return sent == (ssize_t)sizeof(request);
+}
+
+static int collect(pid_t pid, int *status)
+{
+    siginfo_t info = {0};
+    if (waitid(P_PID, pid, &info, WEXITED | WNOHANG | WNOWAIT) < 0 || info.si_pid == 0)
+        return 0;
+    /* The unreaped leader keeps its PID reserved while its group is stopped. */
+    kill(-pid, SIGKILL);
+    while (waitpid(pid, status, 0) < 0 && errno == EINTR) {}
+    return 1;
+}
+
+static void terminate(pid_t pid)
+{
+    if (pid <= 0)
+        return;
+    kill(-pid, SIGKILL);
+    kill(pid, SIGKILL);
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+}
+
+int main(int argc, char **argv)
+{
+    if (argc < 5) {
+        fputs("Usage: supervisor ROUTER KERNEL DESKTOP_SOCKET KERNEL_ARGS...\n", stderr);
+        return 2;
+    }
+    char user[256];
+    if (snprintf(user, sizeof(user), "user,id=net,ipv6=off,hostfwd=unix:%s-:5900",
+            argv[3]) >= (int)sizeof(user)) {
+        fputs("Desktop socket path is too long.\n", stderr);
+        return 2;
+    }
+    sigset_t signals;
+    sigemptyset(&signals);
+    sigaddset(&signals, SIGTERM);
+    sigaddset(&signals, SIGINT);
+    sigaddset(&signals, SIGHUP);
+    sigaddset(&signals, SIGCHLD);
+    int network[2];
+    if (sigprocmask(SIG_BLOCK, &signals, NULL) < 0 ||
+            socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, network) < 0) {
+        perror("UML supervisor setup");
+        return 1;
+    }
+    int buffer_size = 1024 * 1024;
+    for (int i = 0; i < 2; i++) {
+        setsockopt(network[i], SOL_SOCKET, SO_RCVBUF, &buffer_size, sizeof(buffer_size));
+        setsockopt(network[i], SOL_SOCKET, SO_SNDBUF, &buffer_size, sizeof(buffer_size));
+    }
+
+    pid_t parent = getpid();
+    pid_t router = fork();
+    if (router == 0) {
+        close(network[0]);
+        prepare_child(parent, network[1]);
+        char dgram[80];
+        snprintf(dgram, sizeof(dgram), "dgram,id=link,local.type=fd,local.str=%d", network[1]);
+        execl(argv[1], argv[1], "-machine", "none", "-nodefaults", "-display", "none",
+                "-serial", "none", "-monitor", "none", "-netdev", user, "-netdev", dgram,
+                "-netdev", "hubport,id=internet,hubid=0,netdev=net",
+                "-netdev", "hubport,id=guest,hubid=0,netdev=link", (char *)NULL);
+        perror("UML network router");
+        _exit(127);
+    }
+    if (router < 0) {
+        perror("UML router fork");
+        return 1;
+    }
+    pid_t guest = fork();
+    if (guest == 0) {
+        close(network[1]);
+        prepare_child(parent, network[0]);
+        char net[64];
+        snprintf(net, sizeof(net), "vec0:transport=fd,fd=%d", network[0]);
+        char *arguments[argc];
+        arguments[0] = argv[2];
+        arguments[1] = net;
+        for (int i = 4; i < argc; i++)
+            arguments[i - 2] = argv[i];
+        arguments[argc - 2] = NULL;
+        execv(argv[2], arguments);
+        perror("UML kernel");
+        _exit(127);
+    }
+    close(network[0]);
+    close(network[1]);
+    if (guest < 0) {
+        perror("UML guest fork");
+        terminate(router);
+        return 1;
+    }
+
+    int status = 0, router_status = 0, poweroff_sent = 0;
+    int64_t deadline = 0;
+    struct pollfd input = { .fd = STDIN_FILENO, .events = POLLIN };
+    for (;;) {
+        if (collect(guest, &status)) {
+            terminate(router);
+            return WIFEXITED(status) && router > 0 ? WEXITSTATUS(status) : 1;
+        }
+        if (router > 0 && collect(router, &router_status)) {
+            fputs("UML network router exited.\n", stderr);
+            router = -1;
+            if (!deadline)
+                deadline = milliseconds() + 15000;
+        }
+        if (!deadline && poll(&input, 1, 0) > 0) {
+            char command;
+            if (read(STDIN_FILENO, &command, 1) == 1 && command == 'q')
+                deadline = milliseconds() + 15000;
+            else
+                input.fd = -1;
+        }
+        if (deadline) {
+            if (!poweroff_sent)
+                poweroff_sent = request_poweroff();
+            if (milliseconds() >= deadline)
+                break;
+        }
+        struct timespec delay = { .tv_nsec = 200000000 };
+        int signal = sigtimedwait(&signals, NULL, &delay);
+        if ((signal == SIGTERM || signal == SIGINT || signal == SIGHUP) && !deadline)
+            deadline = milliseconds() + 15000;
+    }
+    fputs("UML shutdown timed out.\n", stderr);
+    terminate(guest);
+    terminate(router);
+    return 1;
+}

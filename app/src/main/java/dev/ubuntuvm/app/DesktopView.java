@@ -5,49 +5,124 @@ import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Rect;
 import android.graphics.RectF;
+import android.hardware.input.InputManager;
+import android.text.InputType;
 import android.util.SparseIntArray;
+import android.view.InputDevice;
 import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.PointerIcon;
 import android.view.View;
+import android.view.ViewConfiguration;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputMethodManager;
 
-final class DesktopView extends View {
+final class DesktopView extends View implements InputManager.InputDeviceListener {
+    private static final float TOUCHPAD_GAIN = 1.5f;
     private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final RectF image = new RectF();
+    private final RectF cursorArea = new RectF();
     private final SparseIntArray heldKeys = new SparseIntArray();
+    private final InputManager inputManager;
+    private final TouchpadGesture touchpad;
     private RfbSession session;
+    private RfbSession.Cursor cursor;
+    private boolean mouseConnected;
+    private boolean touchpadStream;
+    private boolean showTouchCursor;
+    private float pointerX = 0.5f;
+    private float pointerY = 0.5f;
 
     DesktopView(Context context) {
         super(context);
+        inputManager = context.getSystemService(InputManager.class);
+        touchpad = new TouchpadGesture(ViewConfiguration.get(context),
+                context.getResources().getDisplayMetrics().density, this::sendTouchpadPointer);
         setFocusableInTouchMode(true);
         setContentDescription(context.getText(R.string.vm_desktop));
         setBackgroundColor(0xff100f11);
     }
 
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        inputManager.registerInputDeviceListener(this, null);
+        updateMouseConnection();
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        inputManager.unregisterInputDeviceListener(this);
+        touchpad.cancel();
+        super.onDetachedFromWindow();
+    }
+
+    @Override
+    public void onInputDeviceAdded(int id) {
+        updateMouseConnection();
+    }
+
+    @Override
+    public void onInputDeviceRemoved(int id) {
+        updateMouseConnection();
+    }
+
+    @Override
+    public void onInputDeviceChanged(int id) {
+        updateMouseConnection();
+    }
+
+    private void updateMouseConnection() {
+        boolean connected = false;
+        for (int id : inputManager.getInputDeviceIds()) {
+            InputDevice device = inputManager.getInputDevice(id);
+            if (device != null && !device.isVirtual() && (device.supportsSource(InputDevice.SOURCE_MOUSE)
+                    || device.supportsSource(InputDevice.SOURCE_TOUCHPAD))) {
+                connected = true;
+                break;
+            }
+        }
+        if (mouseConnected != connected) {
+            mouseConnected = connected;
+            touchpad.cancel();
+            showTouchCursor(!connected);
+        }
+    }
+
     void connect(RfbSession.Connector connector, Runnable frameReady, Runnable failed) {
         if (session != null) return;
+        showTouchCursor(!mouseConnected);
         RfbSession[] opening = new RfbSession[1];
         opening[0] = new RfbSession(this::postInvalidateOnAnimation, () -> post(() -> {
             if (session == opening[0]) {
                 disconnect();
                 failed.run();
             }
-        }), icon -> post(() -> {
+        }), shape -> post(() -> {
             if (session == opening[0]) {
-                setPointerIcon(icon != null ? icon
+                cursor = shape;
+                setPointerIcon(shape != null ? PointerIcon.create(shape.bitmap(), shape.hotspotX(), shape.hotspotY())
                         : PointerIcon.getSystemIcon(getContext(), PointerIcon.TYPE_NULL));
+                postInvalidateOnAnimation();
             }
         }));
         session = opening[0];
         session.start(connector, () -> post(() -> {
-            if (session == opening[0]) frameReady.run();
+            if (session != opening[0]) return;
+            frameReady.run();
+            getContext().getSystemService(InputMethodManager.class).restartInput(this);
         }));
     }
 
     void disconnect() {
+        touchpad.cancel();
+        touchpadStream = false;
         if (session != null) session.close();
         session = null;
+        cursor = null;
+        pointerX = pointerY = 0.5f;
         image.setEmpty();
         setPointerIcon(null);
         heldKeys.clear();
@@ -61,6 +136,15 @@ final class DesktopView extends View {
         boolean firstDraw = image.isEmpty();
         session.draw(canvas, image, paint, getWidth(), getHeight());
         if (firstDraw && !image.isEmpty()) setPointerIcon(getPointerIcon());
+        if (showTouchCursor && cursor != null && !image.isEmpty()) {
+            float x = image.left + pointerX * (image.width() - 1) - cursor.hotspotX();
+            float y = image.top + pointerY * (image.height() - 1) - cursor.hotspotY();
+            cursorArea.set(x, y, x + cursor.bitmap().getWidth(), y + cursor.bitmap().getHeight());
+            int save = canvas.save();
+            canvas.clipRect(image);
+            canvas.drawBitmap(cursor.bitmap(), null, cursorArea, paint);
+            canvas.restoreToCount(save);
+        }
     }
 
     @Override
@@ -74,11 +158,21 @@ final class DesktopView extends View {
         if (session == null || image.isEmpty()) return false;
         requestFocus();
         int action = event.getActionMasked();
-        boolean touch = event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER;
+        boolean touch = event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)
+                && event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER;
+        if (touch && action == MotionEvent.ACTION_DOWN) {
+            touchpadStream = !mouseConnected;
+            showTouchCursor(touchpadStream);
+        }
+        if (touch && touchpadStream) {
+            if (touchpad.onTouchEvent(event)) performClick();
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) touchpadStream = false;
+            return true;
+        }
         int buttons = mouseButtons(event);
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) buttons = 0;
         else if (touch) buttons = 1;
-        sendPointer(event, buttons, 0);
+        sendAbsolutePointer(event, buttons, 0);
         if (touch && action == MotionEvent.ACTION_UP) performClick();
         return true;
     }
@@ -94,7 +188,7 @@ final class DesktopView extends View {
         if (session == null || image.isEmpty() || event.getActionMasked() != MotionEvent.ACTION_HOVER_MOVE) {
             return super.onHoverEvent(event);
         }
-        sendPointer(event, mouseButtons(event), 0);
+        sendAbsolutePointer(event, mouseButtons(event), 0);
         return true;
     }
 
@@ -105,11 +199,11 @@ final class DesktopView extends View {
             case MotionEvent.ACTION_SCROLL -> {
                 float scroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL);
                 if (scroll == 0) return super.onGenericMotionEvent(event);
-                sendPointer(event, mouseButtons(event), scroll > 0 ? 8 : 16);
+                sendAbsolutePointer(event, mouseButtons(event), scroll > 0 ? 8 : 16);
                 return true;
             }
             case MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> {
-                sendPointer(event, mouseButtons(event), 0);
+                sendAbsolutePointer(event, mouseButtons(event), 0);
                 return true;
             }
             default -> {
@@ -126,9 +220,47 @@ final class DesktopView extends View {
         return buttons;
     }
 
-    private void sendPointer(MotionEvent event, int buttons, int wheel) {
-        session.pointer((event.getX() - image.left) / image.width(),
-                (event.getY() - image.top) / image.height(), buttons, wheel);
+    private void sendAbsolutePointer(MotionEvent event, int buttons, int wheel) {
+        touchpad.cancel();
+        showTouchCursor(false);
+        pointerX = clamp((event.getX() - image.left) / image.width());
+        pointerY = clamp((event.getY() - image.top) / image.height());
+        session.pointer(pointerX, pointerY, buttons, wheel);
+    }
+
+    private void sendTouchpadPointer(float dx, float dy, int buttons, int wheel) {
+        if (session == null || image.isEmpty()) return;
+        pointerX = clamp(pointerX + TOUCHPAD_GAIN * dx / image.width());
+        pointerY = clamp(pointerY + TOUCHPAD_GAIN * dy / image.height());
+        session.pointer(pointerX, pointerY, buttons, wheel);
+        if (dx != 0 || dy != 0) postInvalidateOnAnimation();
+    }
+
+    private void showTouchCursor(boolean visible) {
+        if (showTouchCursor == visible) return;
+        showTouchCursor = visible;
+        postInvalidateOnAnimation();
+    }
+
+    private static float clamp(float coordinate) {
+        return Math.max(0, Math.min(1, coordinate));
+    }
+
+    @Override
+    public boolean onCheckIsTextEditor() {
+        return session != null;
+    }
+
+    @Override
+    public InputConnection onCreateInputConnection(EditorInfo info) {
+        if (session == null) return null;
+        info.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+        info.imeOptions = EditorInfo.IME_ACTION_NONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI
+                | EditorInfo.IME_FLAG_NO_FULLSCREEN | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
+        info.initialSelStart = 0;
+        info.initialSelEnd = 0;
+        return new DesktopInputConnection(this, session);
     }
 
     @Override
@@ -156,16 +288,17 @@ final class DesktopView extends View {
     @Override
     public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
-        if (!focused) releaseKeys();
+        if (!focused) releaseInput();
     }
 
     @Override
     protected void onFocusChanged(boolean focused, int direction, Rect previous) {
         super.onFocusChanged(focused, direction, previous);
-        if (!focused) releaseKeys();
+        if (!focused) releaseInput();
     }
 
-    private void releaseKeys() {
+    private void releaseInput() {
+        touchpad.cancel();
         if (session != null) {
             for (int index = 0; index < heldKeys.size(); index++) {
                 session.key(heldKeys.valueAt(index), false);
@@ -176,9 +309,9 @@ final class DesktopView extends View {
 
     private static int keysym(int code, KeyEvent event) {
         return switch (code) {
-            case KeyEvent.KEYCODE_DEL -> 0xff08;
-            case KeyEvent.KEYCODE_TAB -> 0xff09;
-            case KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> 0xff0d;
+            case KeyEvent.KEYCODE_DEL -> RfbMessages.BACKSPACE;
+            case KeyEvent.KEYCODE_TAB -> RfbMessages.TAB;
+            case KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> RfbMessages.RETURN;
             case KeyEvent.KEYCODE_ESCAPE -> 0xff1b;
             case KeyEvent.KEYCODE_MOVE_HOME -> 0xff50;
             case KeyEvent.KEYCODE_DPAD_LEFT -> 0xff51;
@@ -188,7 +321,7 @@ final class DesktopView extends View {
             case KeyEvent.KEYCODE_PAGE_UP -> 0xff55;
             case KeyEvent.KEYCODE_PAGE_DOWN -> 0xff56;
             case KeyEvent.KEYCODE_MOVE_END -> 0xff57;
-            case KeyEvent.KEYCODE_FORWARD_DEL -> 0xffff;
+            case KeyEvent.KEYCODE_FORWARD_DEL -> RfbMessages.DELETE;
             case KeyEvent.KEYCODE_SHIFT_LEFT -> 0xffe1;
             case KeyEvent.KEYCODE_SHIFT_RIGHT -> 0xffe2;
             case KeyEvent.KEYCODE_CTRL_LEFT -> 0xffe3;
@@ -201,7 +334,7 @@ final class DesktopView extends View {
                 }
                 int ch = event.getUnicodeChar(event.getMetaState() & ~KeyEvent.META_CTRL_MASK);
                 if (ch < 32 || (ch & KeyCharacterMap.COMBINING_ACCENT) != 0) yield 0;
-                yield ch <= 255 ? ch : 0x01000000 | ch;
+                yield RfbMessages.characterKeysym(ch);
             }
         };
     }
