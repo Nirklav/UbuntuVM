@@ -12,13 +12,11 @@ import java.util.List;
 final class UmlEngine implements VmEngine {
     private final Context context;
     private final File directory;
-    private final File desktop;
     private Process supervisor;
 
     UmlEngine(Context context) {
         this.context = context;
         directory = new File(context.getFilesDir(), "uml");
-        desktop = new File(directory, "desktop.sock");
     }
 
     @Override
@@ -36,13 +34,14 @@ final class UmlEngine implements VmEngine {
 
         Files.createDirectories(directory.toPath());
         File disk = GuestRuntime.prepareDisk(context);
-        Files.deleteIfExists(desktop.toPath());
-        Files.deleteIfExists(directory.toPath().resolve("guest/mconsole"));
-        Files.deleteIfExists(directory.toPath().resolve("guest/pid"));
+        GuestRuntime.installBootAsset(context, directory, "keymaps/en-us");
+        for (String path : List.of("desktop.sock", "scanout.sock", "virtio-gpu.sock", "guest/mconsole", "guest/pid")) {
+            Files.deleteIfExists(directory.toPath().resolve(path));
+        }
 
         List<String> arguments = new ArrayList<>(List.of(
                 launcher.getAbsolutePath(), program.getAbsolutePath(), router.getAbsolutePath(),
-                kernel.getAbsolutePath(), desktop.getAbsolutePath(),
+                kernel.getAbsolutePath(), new File(directory, "desktop.sock").getAbsolutePath(),
                 "stub_exe=" + stub.getAbsolutePath(), "mem=2048M", "ubd0=" + disk.getAbsolutePath(),
                 "root=/dev/ubda", "rw", "seccomp=auto", "con=null", "con0=null,fd:1",
                 "uml_dir=" + directory.getAbsolutePath(), "umid=guest"));
@@ -57,8 +56,7 @@ final class UmlEngine implements VmEngine {
 
     @Override
     public LocalSocket connectDesktop(boolean scanout) throws IOException {
-        if (scanout) throw new IOException("UML has no separate display socket.");
-        return GuestRuntime.connect(desktop);
+        return GuestRuntime.connect(new File(directory, scanout ? "scanout.sock" : "desktop.sock"));
     }
 
     @Override

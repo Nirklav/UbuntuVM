@@ -16,4 +16,4 @@ ExecStart=+/usr/local/libexec/ubuntuvm/display.sh
 ExecStartPost=/usr/local/libexec/ubuntuvm/wait-display.sh
 StandardOutput=journal+console
 StandardError=journal+console
-TimeoutStartSec=45
+TimeoutStartSec=60

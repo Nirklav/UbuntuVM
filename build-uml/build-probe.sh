@@ -29,7 +29,7 @@ if ! git -C "$tree" rev-parse --verify HEAD >/dev/null 2>&1; then
     git -C "$tree" checkout --detach FETCH_HEAD
 fi
 test "$(git -C "$tree" rev-parse HEAD)" = "$revision"
-for patch in android-physmem.patch mconsole-poweroff.patch arm64-guest-instruction-pointer.patch; do
+for patch in android-physmem.patch mconsole-poweroff.patch arm64-guest-instruction-pointer.patch console-vt.patch; do
     source_patch="$project/build-uml/$patch"
     if git -C "$tree" apply --check "$source_patch"; then
         git -C "$tree" apply "$source_patch"
@@ -53,7 +53,8 @@ kbuild=(make -C "$tree" O="$object" ARCH=um SUBARCH=arm64 LLVM=1
 "${kbuild[@]}" olddefconfig
 required=(STATIC_LINK PAGE_SIZE_16KB BLK_DEV_INITRD)
 if [ "$mode" = desktop ]; then
-    required+=(UML_NET_VECTOR INET UNIX BLK_DEV_UBD EXT4_FS CGROUPS MCONSOLE)
+    required+=(UML_NET_VECTOR INET UNIX BLK_DEV_UBD EXT4_FS CGROUPS MCONSOLE
+               UML_DMA_EMULATION UML_IOMEM_EMULATION VIRTIO_UML DRM_VIRTIO_GPU DRM_VIRTIO_GPU_KMS VT)
 fi
 for option in "${required[@]}"; do
     grep -qx "CONFIG_$option=y" "$object/.config"

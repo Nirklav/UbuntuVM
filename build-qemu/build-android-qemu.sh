@@ -13,13 +13,16 @@ chmod +x "$PKG_CONFIG"
 
 patch -d "$source" -p1 < "$script_dir/bionic-shm.patch"
 patch -d "$source" -p1 < "$script_dir/vnc-refresh.patch"
+patch -d "$source" -p1 < "$script_dir/uml-virtio-gpu.patch"
+install -m644 "$script_dir/uml-virtio-gpu.inc.c" "$source/contrib/vhost-user-gpu/"
 
 cd "$work"
 "$source/configure" \
     --cc=aarch64-linux-android30-clang --cxx=aarch64-linux-android30-clang++ \
     --cross-prefix="$(dirname "$(command -v llvm-ar)")/llvm-" \
     --target-list=aarch64-softmmu --without-default-features --enable-tcg \
-    --enable-fdt=internal --enable-slirp --enable-pixman --enable-vnc \
+    --enable-fdt=internal --enable-slirp --enable-pixman --enable-vnc --enable-vhost-user \
+    --extra-cflags=-DUBUNTUVM_UML_GPU \
     --enable-pie --disable-tools --disable-docs \
     --disable-debug-info --disable-install-blobs --with-coroutine=sigaltstack
 ninja -j 8 qemu-system-aarch64

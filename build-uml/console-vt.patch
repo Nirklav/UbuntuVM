@@ -1,0 +1,34 @@
+diff --git a/arch/um/drivers/stdio_console.c b/arch/um/drivers/stdio_console.c
+--- a/arch/um/drivers/stdio_console.c
++++ b/arch/um/drivers/stdio_console.c
+@@ -45,10 +45,19 @@
+ static int con_remove(int n, char **con_remove);
+ 
++/* The VT driver owns the standard tty major when built into UML. */
++#ifdef CONFIG_VT
++#define UML_CONSOLE_NAME "ttyUML"
++#define UML_CONSOLE_MAJOR 0
++#else
++#define UML_CONSOLE_NAME "tty"
++#define UML_CONSOLE_MAJOR TTY_MAJOR
++#endif
++
+ 
+ /* Const, except for .mc.list */
+ static struct line_driver driver = {
+ 	.name 			= "UML console",
+-	.device_name 		= "tty",
+-	.major 			= TTY_MAJOR,
++	.device_name 		= UML_CONSOLE_NAME,
++	.major 			= UML_CONSOLE_MAJOR,
+ 	.minor_start 		= 0,
+ 	.type 		 	= TTY_DRIVER_TYPE_CONSOLE,
+@@ -132,7 +141,7 @@
+ 
+ /* No locking for register_console call - relies on single-threaded initcalls */
+ static struct console stdiocons = {
+-	.name		= "tty",
++	.name		= UML_CONSOLE_NAME,
+ 	.write		= uml_console_write,
+ 	.device		= uml_console_device,
+ 	.setup		= uml_console_setup,

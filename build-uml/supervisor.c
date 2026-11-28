@@ -14,6 +14,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#define GPU_SOCKET "virtio-gpu.sock"
+
 static void prepare_child(pid_t parent, int fd)
 {
     sigset_t signals;
@@ -72,6 +74,20 @@ static void terminate(pid_t pid)
     while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
 }
 
+static int gpu_listener(void)
+{
+    const struct sockaddr_un address = { .sun_family = AF_UNIX, .sun_path = GPU_SOCKET };
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+
+    if (fd < 0) return -1;
+    if (bind(fd, (const struct sockaddr *)&address, sizeof(address)) == 0 &&
+            listen(fd, 1) == 0) return fd;
+    int error = errno;
+    close(fd);
+    errno = error;
+    return -1;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 5) {
@@ -102,20 +118,34 @@ int main(int argc, char **argv)
         setsockopt(network[i], SOL_SOCKET, SO_SNDBUF, &buffer_size, sizeof(buffer_size));
     }
 
+    int display = gpu_listener();
+    if (display < 0) {
+        perror("UML GPU socket");
+        return 1;
+    }
+
     pid_t parent = getpid();
     pid_t router = fork();
     if (router == 0) {
         close(network[0]);
         prepare_child(parent, network[1]);
+        if (fcntl(display, F_SETFD, 0) < 0) {
+            perror("UML GPU listener fd");
+            _exit(127);
+        }
         char dgram[80];
+        char gpu[80];
         snprintf(dgram, sizeof(dgram), "dgram,id=link,local.type=fd,local.str=%d", network[1]);
+        snprintf(gpu, sizeof(gpu), "uml-virtio-gpu,listener-fd=%d", display);
         execl(argv[1], argv[1], "-machine", "none", "-nodefaults", "-display", "none",
+                "-L", ".", "-device", gpu, "-vnc", "unix:scanout.sock",
                 "-serial", "none", "-monitor", "none", "-netdev", user, "-netdev", dgram,
                 "-netdev", "hubport,id=internet,hubid=0,netdev=net",
                 "-netdev", "hubport,id=guest,hubid=0,netdev=link", (char *)NULL);
         perror("UML network router");
         _exit(127);
     }
+    close(display);
     if (router < 0) {
         perror("UML router fork");
         return 1;
@@ -126,12 +156,16 @@ int main(int argc, char **argv)
         prepare_child(parent, network[0]);
         char net[64];
         snprintf(net, sizeof(net), "vec0:transport=fd,fd=%d", network[0]);
-        char *arguments[argc];
+        char *arguments[argc + 3];
         arguments[0] = argv[2];
         arguments[1] = net;
+        arguments[2] = "virtio_uml.device=" GPU_SOCKET ":16";
+        arguments[3] = "ubuntuvm.display=virtio-gpu";
+        arguments[4] = "console=ttyUML0";
+        arguments[5] = "systemd.getty_auto=no";
         for (int i = 4; i < argc; i++)
-            arguments[i - 2] = argv[i];
-        arguments[argc - 2] = NULL;
+            arguments[i + 2] = argv[i];
+        arguments[argc + 2] = NULL;
         execv(argv[2], arguments);
         perror("UML kernel");
         _exit(127);

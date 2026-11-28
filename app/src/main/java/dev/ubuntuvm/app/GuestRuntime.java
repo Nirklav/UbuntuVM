@@ -10,6 +10,7 @@ import android.os.Build;
 import java.io.DataInputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.RandomAccessFile;
 import java.net.Inet4Address;
 import java.net.InetAddress;
@@ -52,6 +53,19 @@ final class GuestRuntime {
 
     static File diskDirectory(Context context) {
         return new File(context.getFilesDir(), "vm");
+    }
+
+    static void installBootAsset(Context context, File directory, String name) throws IOException {
+        File file = new File(directory, name);
+        File temporary = new File(directory, name + ".part");
+        Files.createDirectories(file.toPath().getParent());
+        try (InputStream source = context.getAssets().open("runtime/" + name)) {
+            Files.copy(source, temporary.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            Files.move(temporary.toPath(), file.toPath(),
+                    StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } finally {
+            Files.deleteIfExists(temporary.toPath());
+        }
     }
 
     static File prepareDisk(Context context) throws IOException {

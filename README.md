@@ -2,7 +2,7 @@
 
 UbuntuVM is a standalone Android app that runs an Ubuntu desktop locally on the Galaxy Z Fold8, with Samsung DeX support as a project goal. It uses QEMU with TCG to run Ubuntu and Xfce.
 
-An Android foreground service manages the virtual machine. On a disk built with the virtio-gpu support, Xorg drives QEMU's virtual 2D display and the Android client reads its RFB frames directly from a private Unix socket. QEMU schedules a display refresh when the guest reports changed pixels. A separate connection forwards keyboard and pointer events to X11 through TigerVNC. Older disks and UML use TigerVNC for both frames and input. Ubuntu accesses the internet through QEMU user-mode networking and receives the current time and available IPv4 DNS servers from Android at boot.
+An Android foreground service manages the virtual machine. On a disk built with virtio-gpu support, Xorg drives the virtual 2D display and the Android client reads its RFB frames directly from a private Unix socket. Both QEMU and UML schedule a display refresh when the guest reports changed pixels. A separate connection forwards keyboard and pointer events to X11 through TigerVNC. Older disks use TigerVNC for both frames and input. Ubuntu accesses the internet through QEMU user-mode networking and receives the current time and available IPv4 DNS servers from Android at boot.
 
 ## Build
 
@@ -108,7 +108,7 @@ The build checks out the pinned ARM64 UML source and applies the guest RAM patch
 
 ## Build with QEMU and experimental UML
 
-Build the regular Ubuntu disk and Android QEMU runtime first. The UML variant runs Ubuntu from its own ext4 disk and uses the QEMU executable as a libslirp router with an Ethernet link to UML. The Android client connects to the same private RFB socket as in the QEMU build.
+Build the regular Ubuntu disk and Android QEMU runtime first. The UML supervisor starts the ARM64 kernel as a process and uses a separate QEMU process for networking and display. UML sends virtio-gpu commands over a private vhost-user socket to the 2D backend compiled into that process. The Android client connects to the backend's RFB socket for frames and cursor shapes.
 
 On the Linux build host, build the UML desktop kernel. The build adds a management console command that requests an orderly shutdown through the guest's `/sbin/poweroff`.
 

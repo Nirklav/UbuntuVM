@@ -9,11 +9,9 @@ import org.json.JSONObject;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.nio.file.StandardCopyOption;
 import java.util.List;
 
 final class QemuEngine implements VmEngine {
@@ -35,10 +33,9 @@ final class QemuEngine implements VmEngine {
             throw new StartupException(R.string.vm_runtime_missing);
         }
         GuestRuntime.prepareDisk(context);
-        install("kernel");
-        install("initrd");
-        Files.createDirectories(directory.toPath().resolve("keymaps"));
-        install("keymaps/en-us");
+        for (String asset : List.of("kernel", "initrd", "keymaps/en-us")) {
+            GuestRuntime.installBootAsset(context, directory, asset);
+        }
         Files.deleteIfExists(new File(directory, "qmp.sock").toPath());
         Files.deleteIfExists(new File(directory, "desktop.sock").toPath());
         Files.deleteIfExists(new File(directory, "scanout.sock").toPath());
@@ -78,18 +75,6 @@ final class QemuEngine implements VmEngine {
     private String kernelCommandLine() {
         return "root=/dev/vda rw rootwait console=ttyAMA0 ubuntuvm.display=virtio-gpu "
                 + String.join(" ", GuestRuntime.bootParameters(context));
-    }
-
-    private void install(String name) throws IOException {
-        File file = new File(directory, name);
-        File temporary = new File(directory, name + ".part");
-        try (InputStream source = context.getAssets().open("runtime/" + name)) {
-            Files.copy(source, temporary.toPath(), StandardCopyOption.REPLACE_EXISTING);
-            Files.move(temporary.toPath(), file.toPath(),
-                    StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-        } finally {
-            Files.deleteIfExists(temporary.toPath());
-        }
     }
 
     @Override
