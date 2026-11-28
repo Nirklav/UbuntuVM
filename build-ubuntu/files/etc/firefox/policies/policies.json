@@ -1,0 +1,7 @@
+{
+  "policies": {
+    "Preferences": {
+      "media.ffvpx.enabled": { "Value": false, "Status": "default" }
+    }
+  }
+}

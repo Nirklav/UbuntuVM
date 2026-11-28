@@ -26,7 +26,7 @@ val stageUbuntuAssets = tasks.register<Sync>("stageUbuntuAssets") {
 }
 
 val umlRuntime = rootProject.layout.buildDirectory.dir("uml-desktop")
-val umlNativeFiles = listOf("libuml-kernel.so", "libuml-stub.so", "libuml-supervisor.so")
+val umlNativeFiles = listOf("libuml-kernel.so", "libuml-stub.so", "libuml-supervisor.so", "libuml-framebuffer.so")
 
 android {
     namespace = "dev.ubuntuvm.app"

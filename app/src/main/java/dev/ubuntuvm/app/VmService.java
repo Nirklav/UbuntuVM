@@ -65,13 +65,13 @@ public final class VmService extends Service {
 
         RfbSession.Connector desktopConnector() {
             Run run = active;
-            return scanout -> {
+            return channel -> {
                 if (run == null || active != run || run.stopping) {
                     throw new IOException("Ubuntu is no longer running.");
                 }
-                LocalSocket socket = run.engine.connectDesktop(scanout);
+                LocalSocket socket = run.engine.connectDesktop(channel);
                 if (active == run && !run.stopping) return socket;
-                socket.close();
+                if (socket != null) socket.close();
                 throw new IOException("Ubuntu stopped while connecting to the desktop.");
             };
         }
@@ -136,6 +136,7 @@ public final class VmService extends Service {
                 String line;
                 while ((line = output.readLine()) != null) {
                     if (!line.trim().isEmpty()) run.console = line;
+                    if (line.contains("UML VirGL")) Log.i("UbuntuVM", line);
                     if (!ready && line.contains("Ready!")) {
                         ready = true;
                         main.post(() -> {
@@ -167,6 +168,7 @@ public final class VmService extends Service {
                     Thread.currentThread().interrupt();
                 }
             }
+            run.engine.close();
             String detail = failure;
             main.post(() -> {
                 if (active != run) return;

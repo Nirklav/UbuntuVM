@@ -1,0 +1,18 @@
+diff --git a/arch/um/drivers/Makefile b/arch/um/drivers/Makefile
+--- a/arch/um/drivers/Makefile
++++ b/arch/um/drivers/Makefile
+@@ -38,12 +38,13 @@ obj-y += $(harddog-builtin-y) $(harddog-builtin-m)
+ obj-$(CONFIG_BLK_DEV_COW_COMMON) += cow_user.o
+ obj-$(CONFIG_UML_RANDOM) += random.o
+ obj-$(CONFIG_VIRTIO_UML) += virtio_uml.o
++obj-$(CONFIG_DRM_VIRTIO_GPU) += ubuntuvm_codec_kern.o ubuntuvm_codec_user.o
+ obj-$(CONFIG_UML_RTC) += rtc.o
+ obj-$(CONFIG_UML_PCI) += virt-pci.o
+ obj-$(CONFIG_UML_PCI_OVER_VIRTIO) += virtio_pcidev.o
+ obj-$(CONFIG_UML_PCI_OVER_VFIO) += vfio_uml.o
+ 
+ # pcap_user.o must be added explicitly.
+-USER_OBJS := fd.o null.o pty.o tty.o xterm.o vector_user.o
++USER_OBJS := fd.o null.o pty.o tty.o xterm.o vector_user.o ubuntuvm_codec_user.o
+ CFLAGS_null.o = -DDEV_NULL=$(DEV_NULL_PATH)
+ 

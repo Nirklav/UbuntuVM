@@ -1,10 +1,18 @@
+FROM ubuntu:24.04 AS media
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends build-essential ca-certificates curl xz-utils
+COPY build-mediacodec-ffmpeg.sh mediacodec-ffmpeg.patch mediacodec-ffmpeg.inc.c install-mediacodec-ffmpeg.sh /build/
+RUN sh /build/build-mediacodec-ffmpeg.sh /opt/ubuntuvm-ffmpeg \
+    && sh /build/install-mediacodec-ffmpeg.sh /opt/ubuntuvm-ffmpeg /out
+
 FROM ubuntu:24.04 AS guest
 
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         ca-certificates dbus-x11 iproute2 sudo systemd systemd-sysv udev \
         fonts-dejavu-core tigervnc-scraping-server tigervnc-standalone-server util-linux \
-        x11-utils xauth xfce4 xfce4-terminal xserver-xorg-core \
+        x11-utils xauth xfce4 xfce4-terminal xserver-xorg-core libgl1-mesa-dri libegl-mesa0 \
     && rm -rf /var/lib/apt/lists/*
 
 RUN apt-get update \
@@ -15,12 +23,14 @@ RUN apt-get update \
     && update-initramfs -u \
     && rm -rf /var/lib/apt/lists/*
 
+COPY --from=media /out/ /
 COPY files/ /
 RUN if ! id ubuntu >/dev/null 2>&1; then useradd --uid 1000 --create-home ubuntu; fi \
-    && usermod --shell /bin/bash --password '*' ubuntu \
+    && usermod --shell /bin/bash --password '*' --append --groups render ubuntu \
     && printf 'ubuntu ALL=(ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/ubuntuvm \
     && chmod 0440 /etc/sudoers.d/ubuntuvm \
     && chmod 0755 /usr/local/libexec/ubuntuvm/*.sh \
+    && chmod 0755 /usr/local/bin/firefox \
     && chmod 0644 /etc/systemd/system/ubuntuvm-*.service \
     && systemctl --root=/ enable ubuntuvm-network.service ubuntuvm-desktop.service
 

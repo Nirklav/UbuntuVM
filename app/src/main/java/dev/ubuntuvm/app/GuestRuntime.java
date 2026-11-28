@@ -108,7 +108,11 @@ final class GuestRuntime {
     }
 
     static LocalSocket connect(File path) throws IOException {
-        LocalSocket socket = new LocalSocket();
+        return connect(path, LocalSocket.SOCKET_STREAM);
+    }
+
+    static LocalSocket connect(File path, int type) throws IOException {
+        LocalSocket socket = new LocalSocket(type);
         try {
             socket.connect(new LocalSocketAddress(
                     path.getAbsolutePath(), LocalSocketAddress.Namespace.FILESYSTEM));

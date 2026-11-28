@@ -1,0 +1,17 @@
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -7661,6 +7661,13 @@ int vrend_renderer_init(const struct vrend_if_cbs *cbs, uint32_t flags)
+    init_features(gles ? 0 : gl_ver,
+                  gles ? gl_ver : 0);
+ 
++   /* Qualcomm's GLES compiler rejects VirGL's indexed second fragment output
++    * despite advertising EXT_blend_func_extended. Let guests use the
++    * single-source rendering path on this driver. */
++   const char *vendor = (const char *)glGetString(GL_VENDOR);
++   if (gles && vendor && strcmp(vendor, "Qualcomm") == 0)
++      clear_feature(feat_dual_src_blend);
++
+    if (!vrend_winsys_has_gl_colorspace())
+       clear_feature(feat_srgb_write_control) ;
+ 

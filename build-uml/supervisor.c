@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #define GPU_SOCKET "virtio-gpu.sock"
+#define FRAMEBUFFER_SOCKET "framebuffer.sock"
 
 static void prepare_child(pid_t parent, int fd)
 {
@@ -74,10 +75,11 @@ static void terminate(pid_t pid)
     while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
 }
 
-static int gpu_listener(void)
+static int local_listener(const char *path, int type)
 {
-    const struct sockaddr_un address = { .sun_family = AF_UNIX, .sun_path = GPU_SOCKET };
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_un address = { .sun_family = AF_UNIX };
+    snprintf(address.sun_path, sizeof(address.sun_path), "%s", path);
+    int fd = socket(AF_UNIX, type | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
 
     if (fd < 0) return -1;
     if (bind(fd, (const struct sockaddr *)&address, sizeof(address)) == 0 &&
@@ -118,25 +120,29 @@ int main(int argc, char **argv)
         setsockopt(network[i], SOL_SOCKET, SO_SNDBUF, &buffer_size, sizeof(buffer_size));
     }
 
-    int display = gpu_listener();
+    int display = local_listener(GPU_SOCKET, SOCK_STREAM);
     if (display < 0) {
         perror("UML GPU socket");
         return 1;
     }
+    int framebuffer = local_listener(FRAMEBUFFER_SOCKET, SOCK_SEQPACKET);
+    if (framebuffer < 0) perror("UML framebuffer socket, using RFB");
 
     pid_t parent = getpid();
     pid_t router = fork();
     if (router == 0) {
         close(network[0]);
         prepare_child(parent, network[1]);
-        if (fcntl(display, F_SETFD, 0) < 0) {
+        if (fcntl(display, F_SETFD, 0) < 0 ||
+                (framebuffer >= 0 && fcntl(framebuffer, F_SETFD, 0) < 0)) {
             perror("UML GPU listener fd");
             _exit(127);
         }
         char dgram[80];
         char gpu[80];
         snprintf(dgram, sizeof(dgram), "dgram,id=link,local.type=fd,local.str=%d", network[1]);
-        snprintf(gpu, sizeof(gpu), "uml-virtio-gpu,listener-fd=%d", display);
+        snprintf(gpu, sizeof(gpu), "uml-virtio-gpu,listener-fd=%d,framebuffer-fd=%d,virgl=on",
+                 display, framebuffer);
         execl(argv[1], argv[1], "-machine", "none", "-nodefaults", "-display", "none",
                 "-L", ".", "-device", gpu, "-vnc", "unix:scanout.sock",
                 "-serial", "none", "-monitor", "none", "-netdev", user, "-netdev", dgram,
@@ -146,6 +152,7 @@ int main(int argc, char **argv)
         _exit(127);
     }
     close(display);
+    if (framebuffer >= 0) close(framebuffer);
     if (router < 0) {
         perror("UML router fork");
         return 1;

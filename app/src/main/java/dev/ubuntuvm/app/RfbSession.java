@@ -6,6 +6,7 @@ import android.graphics.Paint;
 import android.graphics.RectF;
 import android.net.LocalSocket;
 import android.util.Log;
+import android.view.Surface;
 
 import java.io.BufferedInputStream;
 import java.io.DataInputStream;
@@ -32,16 +33,23 @@ final class RfbSession implements AutoCloseable {
     private final Runnable invalidate;
     private final Runnable disconnected;
     private final Consumer<Cursor> cursorChanged;
+    private final SharedFramebufferView sharedDisplay;
+    private final Consumer<Boolean> sharedMode;
     private volatile LocalSocket socket;
     private volatile LocalSocket scanoutSocket;
     private volatile DataOutputStream output;
     private volatile boolean closed;
     private Bitmap pixels;
+    private int width, height;
+    private Runnable firstFrame;
 
-    RfbSession(Runnable invalidate, Runnable disconnected, Consumer<Cursor> cursorChanged) {
+    RfbSession(Runnable invalidate, Runnable disconnected, Consumer<Cursor> cursorChanged,
+               SharedFramebufferView sharedDisplay, Consumer<Boolean> sharedMode) {
         this.invalidate = invalidate;
         this.disconnected = disconnected;
         this.cursorChanged = cursorChanged;
+        this.sharedDisplay = sharedDisplay;
+        this.sharedMode = sharedMode;
     }
 
     record Cursor(Bitmap bitmap, int hotspotX, int hotspotY) {}
@@ -50,7 +58,7 @@ final class RfbSession implements AutoCloseable {
 
     @FunctionalInterface
     interface Connector {
-        LocalSocket open(boolean scanout) throws IOException;
+        LocalSocket open(VmEngine.DesktopChannel channel) throws IOException;
     }
 
     @FunctionalInterface
@@ -59,11 +67,12 @@ final class RfbSession implements AutoCloseable {
     }
 
     void start(Connector connector, Runnable firstFrame) {
-        new Thread(() -> read(connector, firstFrame), "Ubuntu desktop reader").start();
+        this.firstFrame = firstFrame;
+        new Thread(() -> read(connector), "Ubuntu desktop reader").start();
     }
 
-    private void read(Connector connector, Runnable firstFrame) {
-        try (LocalSocket connection = connector.open(false)) {
+    private void read(Connector connector) {
+        try (LocalSocket connection = connector.open(VmEngine.DesktopChannel.INPUT)) {
             socket = connection;
             if (closed) return;
             connection.setSoTimeout(5000);
@@ -71,7 +80,9 @@ final class RfbSession implements AutoCloseable {
             DataOutputStream stream = new DataOutputStream(connection.getOutputStream());
             DesktopInfo desktop = handshake(input, stream);
             if (desktop.inputOnly()) {
-                try (LocalSocket scanout = connector.open(true)) {
+                if (sharedDisplay != null) readShared(connector, stream);
+                if (closed) return;
+                try (LocalSocket scanout = connector.open(VmEngine.DesktopChannel.SCANOUT)) {
                     scanoutSocket = scanout;
                     if (closed) return;
                     scanout.setSoTimeout(5000);
@@ -80,10 +91,10 @@ final class RfbSession implements AutoCloseable {
                     DataOutputStream displayOutput = new DataOutputStream(scanout.getOutputStream());
                     DesktopInfo display = handshake(displayInput, displayOutput);
                     cursorChanged.accept(null);
-                    readFrames(scanout, displayInput, displayOutput, stream, display, firstFrame);
+                    readFrames(scanout, displayInput, displayOutput, stream, display);
                 }
             } else {
-                readFrames(connection, input, stream, stream, desktop, firstFrame);
+                readFrames(connection, input, stream, stream, desktop);
             }
         } catch (IOException error) {
             if (!closed) {
@@ -95,8 +106,53 @@ final class RfbSession implements AutoCloseable {
         }
     }
 
+    private void readShared(Connector connector, DataOutputStream inputEvents) {
+        boolean active = false;
+        try (LocalSocket connection = connector.open(VmEngine.DesktopChannel.FRAMEBUFFER)) {
+            if (connection == null) return;
+            scanoutSocket = connection;
+            if (closed) return;
+            connection.setSoTimeout(5000);
+            try (SharedFramebuffer framebuffer = new SharedFramebuffer(connection)) {
+                sharedMode.accept(true);
+                active = true;
+                boolean started = false;
+                output = inputEvents;
+                while (!closed) {
+                    SharedFramebuffer.Frame frame = framebuffer.receive();
+                    boolean resized = false;
+                    if (frame.hasDamage()) {
+                        Surface surface = sharedDisplay.awaitSurface();
+                        if (closed) return;
+                        framebuffer.present(surface, frame);
+                        synchronized (pixelsLock) {
+                            resized = width != frame.width() || height != frame.height();
+                            width = frame.width();
+                            height = frame.height();
+                        }
+                    }
+                    if (frame.cursorChanged()) cursorChanged.accept(framebuffer.cursor(frame));
+                    framebuffer.acknowledge();
+                    if (frame.hasDamage() && !started) {
+                        connection.setSoTimeout(0);
+                        frameReady();
+                        started = true;
+                    }
+                    if (resized) invalidate.run();
+                }
+            }
+        } catch (IOException | LinkageError error) {
+            if (!closed) Log.w("UbuntuVM", "Shared framebuffer unavailable, using RFB.", error);
+        } finally {
+            if (active) {
+                sharedMode.accept(false);
+                cursorChanged.accept(null);
+            }
+        }
+    }
+
     private void readFrames(LocalSocket connection, DataInputStream input, DataOutputStream stream,
-                            DataOutputStream inputEvents, DesktopInfo desktop, Runnable firstFrame)
+                            DataOutputStream inputEvents, DesktopInfo desktop)
             throws IOException {
         replaceFramebuffer(desktop.width(), desktop.height());
         RfbMessages.configureFramebuffer(stream);
@@ -104,13 +160,14 @@ final class RfbSession implements AutoCloseable {
         output = inputEvents;
         int[] colors = new int[MAX_DIMENSION * ROWS_PER_COPY];
         byte[] wire = new byte[colors.length * 4];
+        boolean started = false;
         while (!closed) {
             Bitmap previous = pixels;
             if (readUpdate(input, colors, wire)) {
-                if (firstFrame != null) {
+                if (!started) {
                     connection.setSoTimeout(0);
-                    firstFrame.run();
-                    firstFrame = null;
+                    frameReady();
+                    started = true;
                 }
                 invalidate.run();
             }
@@ -120,9 +177,18 @@ final class RfbSession implements AutoCloseable {
         }
     }
 
+    private void frameReady() {
+        if (firstFrame != null) {
+            firstFrame.run();
+            firstFrame = null;
+        }
+    }
+
     private void replaceFramebuffer(int width, int height) {
         synchronized (pixelsLock) {
             pixels = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+            this.width = width;
+            this.height = height;
         }
     }
 
@@ -153,8 +219,8 @@ final class RfbSession implements AutoCloseable {
         return new DesktopInfo(width, height, false);
     }
 
-    private static void checkDimensions(int width, int height) throws IOException {
-        if (width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION
+    static void checkDimensions(int width, int height) throws IOException {
+        if (width <= 0 || height <= 0 || width > MAX_DIMENSION || height > MAX_DIMENSION
                 || width * height > 8_294_400) {
             throw new IOException("Unsupported desktop dimensions.");
         }
@@ -255,15 +321,14 @@ final class RfbSession implements AutoCloseable {
 
     void draw(Canvas canvas, RectF destination, Paint paint, int availableWidth, int availableHeight) {
         synchronized (pixelsLock) {
-            if (pixels == null) return;
-            float scale = Math.min((float) availableWidth / pixels.getWidth(),
-                    (float) availableHeight / pixels.getHeight());
-            float width = pixels.getWidth() * scale;
-            float height = pixels.getHeight() * scale;
-            float x = (availableWidth - width) / 2;
-            float y = (availableHeight - height) / 2;
-            destination.set(x, y, x + width, y + height);
-            canvas.drawBitmap(pixels, null, destination, paint);
+            if (width == 0 || height == 0) return;
+            float scale = Math.min((float) availableWidth / width, (float) availableHeight / height);
+            float scaledWidth = width * scale;
+            float scaledHeight = height * scale;
+            float x = (availableWidth - scaledWidth) / 2;
+            float y = (availableHeight - scaledHeight) / 2;
+            destination.set(x, y, x + scaledWidth, y + scaledHeight);
+            if (pixels != null) canvas.drawBitmap(pixels, null, destination, paint);
         }
     }
 
@@ -291,9 +356,9 @@ final class RfbSession implements AutoCloseable {
         int width;
         int height;
         synchronized (pixelsLock) {
-            if (pixels == null) return;
-            width = pixels.getWidth();
-            height = pixels.getHeight();
+            if (this.width == 0 || this.height == 0) return;
+            width = this.width;
+            height = this.height;
         }
         int x = Math.min(width - 1, Math.max(0, (int) (relativeX * width)));
         int y = Math.min(height - 1, Math.max(0, (int) (relativeY * height)));
@@ -335,6 +400,11 @@ final class RfbSession implements AutoCloseable {
 
     private static void closeSocket(LocalSocket current) {
         if (current != null) {
+            try {
+                current.shutdownInput();
+            } catch (IOException ignored) {
+                // The connection may already be closed.
+            }
             try {
                 current.close();
             } catch (IOException ignored) {

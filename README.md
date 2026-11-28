@@ -2,7 +2,7 @@
 
 UbuntuVM is a standalone Android app that runs an Ubuntu desktop locally on the Galaxy Z Fold8, with Samsung DeX support as a project goal. It uses QEMU with TCG to run Ubuntu and Xfce.
 
-An Android foreground service manages the virtual machine. On a disk built with virtio-gpu support, Xorg drives the virtual 2D display and the Android client reads its RFB frames directly from a private Unix socket. Both QEMU and UML schedule a display refresh when the guest reports changed pixels. A separate connection forwards keyboard and pointer events to X11 through TigerVNC. Older disks use TigerVNC for both frames and input. Ubuntu accesses the internet through QEMU user-mode networking and receives the current time and available IPv4 DNS servers from Android at boot.
+An Android foreground service manages the virtual machine. On a disk built with virtio-gpu support, Xorg drives the virtual display. UML can render through VirGL and sends changed pixels through a shared framebuffer. QEMU uses RFB over a private Unix socket. A separate connection forwards keyboard and pointer events to X11 through TigerVNC. Older disks use TigerVNC for both frames and input. Ubuntu accesses the internet through QEMU user-mode networking and receives the current time and available IPv4 DNS servers from Android at boot.
 
 ## Build
 
@@ -108,9 +108,9 @@ The build checks out the pinned ARM64 UML source and applies the guest RAM patch
 
 ## Build with QEMU and experimental UML
 
-Build the regular Ubuntu disk and Android QEMU runtime first. The UML supervisor starts the ARM64 kernel as a process and uses a separate QEMU process for networking and display. UML sends virtio-gpu commands over a private vhost-user socket to the 2D backend compiled into that process. The Android client connects to the backend's RFB socket for frames and cursor shapes.
+Build the regular Ubuntu disk and Android QEMU runtime first. The UML supervisor starts the ARM64 kernel as a process and uses a separate QEMU process for networking and display. UML sends virtio-gpu commands over a private vhost-user socket. The backend uses virglrenderer 1.3.0 with Android EGL and OpenGL ES when it can initialize a GLES 3 context. It advertises the 2D feature set if EGL initialization fails. With VirGL enabled, the backend reads the changed scanout region from the GPU into the shared framebuffer. Android copies that region into its native window buffer. The backend waits for an acknowledgment before updating shared memory. The RFB display connection is available as a fallback.
 
-On the Linux build host, build the UML desktop kernel. The build adds a management console command that requests an orderly shutdown through the guest's `/sbin/poweroff`.
+On the Linux build host, build the UML desktop kernel. It enables SMP with a maximum of eight virtual CPUs. The pinned ARM64 port uses one fewer CPU than the host reports by default, with a minimum of one. If UML falls back to ptrace, it runs with one CPU. The management console requests an orderly shutdown through the guest's `/sbin/poweroff`.
 
 ```sh
 NDK=/opt/android-ndk-r30 bash build-uml/build-probe.sh /tmp/ubuntuvm-uml-work desktop
@@ -123,6 +123,25 @@ NDK=/opt/android-ndk-r30 bash build-uml/build-probe.sh /tmp/ubuntuvm-uml-work de
 Install `app/build/outputs/apk/debug/app-debug.apk` and open **UbuntuVM**. Select **QEMU** or **UML (experimental)** and choose **Start Ubuntu**. The app remembers the selection. Shut down Ubuntu to choose another engine.
 
 Both engines use the same Ubuntu disk, including installed software and files. An update uses the existing QEMU disk for both engines. If only an earlier combined build's UML disk exists, UbuntuVM moves that disk into the shared location. If both disks exist, the earlier UML disk remains in its original directory. The standalone UbuntuVM UML app has its own Android application ID and data directory.
+
+### Firefox graphics and video on UML
+
+In Firefox `about:support`, check that **Compositing** shows `WebRender` and that the renderer contains `virgl`. Xorg uses Mesa to drive VirGL. Android logs the actual OpenGL ES renderer under `UML VirGL renderer`.
+
+Firefox launched from the Ubuntu menu or as `firefox` in the terminal uses the guest's private FFmpeg 6.1.5 build on UML. It forwards eligible 8-bit H.264, VP8, VP9, and AV1 packets to Android over `/dev/dri/ubuntuvm-codec`. Android selects a hardware MediaCodec decoder and returns YUV420 frames. If no compatible session opens, FFmpeg uses its software decoder. Firefox can also select its own decoder for a stream. The guest policy defaults `media.ffvpx.enabled` to `false` so FFmpeg can handle VP8 and VP9. The browser's RDD sandbox stays enabled. Check Android `logcat -s UbuntuVM` for `UML MediaCodec` and a vendor codec name to confirm the video path. The bridge returns CPU-accessible frames, so Firefox's VA-API status does not identify it.
+
+The Android app keeps an existing Ubuntu disk on update. For an existing virtio-gpu disk, install the guest package from within Ubuntu and restart the VM so Xorg picks up its new configuration. If `apt` prompts about `20-ubuntuvm.conf`, select the package version to enable Xorg acceleration.
+
+```sh
+sudo apt install ./ubuntuvm-acceleration_0.1_arm64.deb
+```
+
+To reproduce that package on Ubuntu 24.04, use an ARM64 build machine or the `aarch64-linux-gnu` cross-toolchain. On a newer x86-64 build host, set `FFMPEG_SYSROOT` to the extracted Ubuntu 24.04 `libc6-arm64-cross` and `libc6-dev-arm64-cross` packages. The FFmpeg build uses the upstream LGPL 2.1-or-later release and the local patches in `build-ubuntu`.
+
+```sh
+sh build-ubuntu/build-mediacodec-ffmpeg.sh /tmp/ubuntuvm-guest-ffmpeg
+sh build-ubuntu/package-acceleration.sh /tmp/ubuntuvm-guest-ffmpeg build/ubuntuvm-acceleration_0.1_arm64.deb
+```
 
 ### Firefox tab crashes fixed in ARM64 UML
 

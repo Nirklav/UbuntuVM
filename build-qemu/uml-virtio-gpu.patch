@@ -81,7 +81,7 @@ diff --git a/contrib/vhost-user-gpu/vhost-user-gpu.c b/contrib/vhost-user-gpu/vh
  #include "vugbm.h"
  
  enum {
-@@ -42,11 +50,16 @@
+@@ -42,11 +50,17 @@
      QTAILQ_ENTRY(virtio_gpu_simple_resource) next;
  };
  
@@ -94,11 +94,12 @@ diff --git a/contrib/vhost-user-gpu/vhost-user-gpu.c b/contrib/vhost-user-gpu/vh
 +#else
 +enum { UML_GPU_WIDTH = 1600, UML_GPU_HEIGHT = 900, UML_GPU_MAX_DIMENSION = 4096 };
 +static void uml_gpu_display_message(VuGpu *gpu, const VhostUserGpuMsg *message);
++static void uml_gpu_display_update(VuGpu *gpu, int x, int y, int w, int h);
 +#endif
  
  static void vg_handle_ctrl(VuDev *dev, int qidx);
  static void vg_cleanup_mapping(VuGpu *g,
-@@ -140,6 +153,7 @@
+@@ -140,6 +154,7 @@
                                 source_wait_cb, g);
  }
  
@@ -106,7 +107,7 @@ diff --git a/contrib/vhost-user-gpu/vhost-user-gpu.c b/contrib/vhost-user-gpu/vh
  static int
  vg_sock_fd_write(int sock, const void *buf, ssize_t buflen, int fd)
  {
-@@ -178,13 +192,19 @@
+@@ -178,13 +193,19 @@
      return ret;
  }
  
@@ -126,7 +127,7 @@ diff --git a/contrib/vhost-user-gpu/vhost-user-gpu.c b/contrib/vhost-user-gpu/vh
  }
  
  bool
-@@ -264,6 +284,7 @@
+@@ -264,6 +285,7 @@
  }
  
  
@@ -134,7 +135,7 @@ diff --git a/contrib/vhost-user-gpu/vhost-user-gpu.c b/contrib/vhost-user-gpu/vh
  static gboolean
  get_display_info_cb(gint fd, GIOCondition condition, gpointer user_data)
  {
-@@ -350,6 +371,42 @@
+@@ -350,6 +372,42 @@
      cmd->state = VG_CMD_STATE_PENDING;
  }
  
@@ -177,7 +178,7 @@ diff --git a/contrib/vhost-user-gpu/vhost-user-gpu.c b/contrib/vhost-user-gpu/vh
  static void
  vg_resource_create_2d(VuGpu *g,
                        struct virtio_gpu_ctrl_command *cmd)
-@@ -374,6 +431,17 @@
+@@ -374,6 +432,17 @@
          return;
      }
  
@@ -195,7 +196,7 @@ diff --git a/contrib/vhost-user-gpu/vhost-user-gpu.c b/contrib/vhost-user-gpu/vh
      res = g_new0(struct virtio_gpu_simple_resource, 1);
      res->width = c2d.width;
      res->height = c2d.height;
-@@ -409,6 +477,9 @@
+@@ -409,6 +478,9 @@
          return;
      }
  
@@ -205,7 +206,7 @@ diff --git a/contrib/vhost-user-gpu/vhost-user-gpu.c b/contrib/vhost-user-gpu/vh
      QTAILQ_INSERT_HEAD(&g->reslist, res, next);
  }
  
-@@ -430,7 +501,10 @@
+@@ -430,7 +502,10 @@
      scanout->width = 0;
      scanout->height = 0;
  
@@ -217,7 +218,7 @@ diff --git a/contrib/vhost-user-gpu/vhost-user-gpu.c b/contrib/vhost-user-gpu/vh
          VhostUserGpuMsg msg = {
              .request = VHOST_USER_GPU_SCANOUT,
              .size = sizeof(VhostUserGpuScanout),
-@@ -457,6 +531,9 @@
+@@ -457,6 +532,9 @@
      vugbm_buffer_destroy(&res->buffer);
      vg_cleanup_mapping(g, res);
      pixman_image_unref(res->image);
@@ -227,7 +228,7 @@ diff --git a/contrib/vhost-user-gpu/vhost-user-gpu.c b/contrib/vhost-user-gpu/vh
      QTAILQ_REMOVE(&g->reslist, res, next);
      g_free(res);
  }
-@@ -670,7 +747,11 @@
+@@ -670,7 +748,11 @@
      VUGPU_FILL_CMD(ss);
      virtio_gpu_bswap_32(&ss, sizeof(ss));
  
@@ -239,7 +240,7 @@ diff --git a/contrib/vhost-user-gpu/vhost-user-gpu.c b/contrib/vhost-user-gpu/vh
          g_critical("%s: illegal scanout id specified %d",
                     __func__, ss.scanout_id);
          cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_SCANOUT_ID;
-@@ -812,6 +893,18 @@
+@@ -812,6 +894,18 @@
          size_t width = extents->x2 - extents->x1;
          size_t height = extents->y2 - extents->y1;
  
@@ -252,13 +253,13 @@ diff --git a/contrib/vhost-user-gpu/vhost-user-gpu.c b/contrib/vhost-user-gpu/vh
 +            pixman_image_composite32(PIXMAN_OP_SRC, res->image, NULL,
 +                                     surface->image, extents->x1, extents->y1,
 +                                     0, 0, x, y, width, height);
-+            qemu_console_update(g->console, x, y, width, height);
++            uml_gpu_display_update(g, x, y, width, height);
 +        }
 +#else
          if (vugbm_buffer_can_get_dmabuf_fd(&res->buffer)) {
              VhostUserGpuMsg vmsg = {
                  .request = VHOST_USER_GPU_DMABUF_UPDATE,
-@@ -865,6 +958,7 @@
+@@ -865,6 +959,7 @@
              vg_send_msg(g, msg, -1);
              g_free(msg);
          }
@@ -266,7 +267,7 @@ diff --git a/contrib/vhost-user-gpu/vhost-user-gpu.c b/contrib/vhost-user-gpu/vh
          pixman_region_fini(&region);
          pixman_region_fini(&finalregion);
      }
-@@ -947,9 +1041,12 @@
+@@ -947,9 +1042,12 @@
              g_debug("%d %s\n", cmd->cmd_hdr.type,
                      vg_cmd_to_string(cmd->cmd_hdr.type));
  
@@ -280,7 +281,7 @@ diff --git a/contrib/vhost-user-gpu/vhost-user-gpu.c b/contrib/vhost-user-gpu/vh
                  vg_process_cmd(vg, cmd);
              }
          }
-@@ -1012,10 +1109,13 @@
+@@ -1012,10 +1110,13 @@
              }
          };
          g_debug("%s: update", G_STRFUNC);
@@ -295,7 +296,7 @@ diff --git a/contrib/vhost-user-gpu/vhost-user-gpu.c b/contrib/vhost-user-gpu/vh
              update_cursor_data_simple(g, cursor->resource_id,
                                        msg.payload.cursor_update.data);
          }
-@@ -1059,12 +1159,15 @@
+@@ -1059,12 +1160,15 @@
      }
  }
  
@@ -311,7 +312,7 @@ diff --git a/contrib/vhost-user-gpu/vhost-user-gpu.c b/contrib/vhost-user-gpu/vh
  
  static void
  vg_queue_set_started(VuDev *dev, int qidx, bool started)
-@@ -1085,6 +1188,7 @@
+@@ -1085,6 +1189,7 @@
      }
  }
  
@@ -319,7 +320,7 @@ diff --git a/contrib/vhost-user-gpu/vhost-user-gpu.c b/contrib/vhost-user-gpu/vh
  static gboolean
  protocol_features_cb(gint fd, GIOCondition condition, gpointer user_data)
  {
-@@ -1157,19 +1261,24 @@
+@@ -1157,19 +1262,24 @@
      return 0;
  }
  
@@ -344,7 +345,7 @@ diff --git a/contrib/vhost-user-gpu/vhost-user-gpu.c b/contrib/vhost-user-gpu/vh
  static void
  vg_set_features(VuDev *dev, uint64_t features)
  {
-@@ -1188,6 +1297,8 @@
+@@ -1188,6 +1298,8 @@
      g->virgl = virgl;
  }
  
@@ -353,7 +354,7 @@ diff --git a/contrib/vhost-user-gpu/vhost-user-gpu.c b/contrib/vhost-user-gpu/vh
  static int
  vg_get_config(VuDev *dev, uint8_t *config, uint32_t len)
  {
-@@ -1197,9 +1308,11 @@
+@@ -1197,9 +1309,11 @@
          return -1;
      }
  
@@ -365,7 +366,7 @@ diff --git a/contrib/vhost-user-gpu/vhost-user-gpu.c b/contrib/vhost-user-gpu/vh
  
      memcpy(config, &g->virtio_config, len);
  
-@@ -1212,6 +1325,10 @@
+@@ -1212,6 +1326,10 @@
                uint32_t flags)
  {
      VuGpu *g = container_of(dev, VuGpu, dev.parent);
@@ -376,7 +377,7 @@ diff --git a/contrib/vhost-user-gpu/vhost-user-gpu.c b/contrib/vhost-user-gpu/vh
      struct virtio_gpu_config *config = (struct virtio_gpu_config *)data;
  
      if (config->events_clear) {
-@@ -1219,13 +1336,16 @@
+@@ -1219,13 +1337,16 @@
      }
  
      return 0;
@@ -394,7 +395,7 @@ diff --git a/contrib/vhost-user-gpu/vhost-user-gpu.c b/contrib/vhost-user-gpu/vh
      .get_config = vg_get_config,
      .set_config = vg_set_config,
  };
-@@ -1246,6 +1366,9 @@
+@@ -1246,6 +1367,9 @@
      vugbm_device_destroy(&g->gdev);
  }
  
@@ -404,7 +405,7 @@ diff --git a/contrib/vhost-user-gpu/vhost-user-gpu.c b/contrib/vhost-user-gpu/vh
  static GOptionEntry entries[] = {
      { "print-capabilities", 'c', 0, G_OPTION_ARG_NONE, &opt_print_caps,
        "Print capabilities", NULL },
-@@ -1336,3 +1459,4 @@
+@@ -1336,3 +1460,4 @@
  
      return 0;
  }

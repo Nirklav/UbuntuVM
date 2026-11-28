@@ -78,8 +78,12 @@ final class QemuEngine implements VmEngine {
     }
 
     @Override
-    public LocalSocket connectDesktop(boolean scanout) throws IOException {
-        return connect(scanout ? "scanout.sock" : "desktop.sock");
+    public LocalSocket connectDesktop(DesktopChannel channel) throws IOException {
+        return switch (channel) {
+            case INPUT -> connect("desktop.sock");
+            case SCANOUT -> connect("scanout.sock");
+            case FRAMEBUFFER -> null;
+        };
     }
 
     @Override

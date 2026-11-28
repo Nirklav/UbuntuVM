@@ -4,12 +4,17 @@ import android.net.LocalSocket;
 
 import java.io.IOException;
 
-interface VmEngine {
+interface VmEngine extends AutoCloseable {
     Process start() throws IOException;
 
     void requestShutdown() throws IOException;
 
-    LocalSocket connectDesktop(boolean scanout) throws IOException;
+    enum DesktopChannel { INPUT, SCANOUT, FRAMEBUFFER }
+
+    LocalSocket connectDesktop(DesktopChannel channel) throws IOException;
+
+    @Override
+    default void close() {}
 
     final class StartupException extends IOException {
         final int messageId;

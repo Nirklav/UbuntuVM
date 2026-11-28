@@ -14,7 +14,10 @@ chmod +x "$PKG_CONFIG"
 patch -d "$source" -p1 < "$script_dir/bionic-shm.patch"
 patch -d "$source" -p1 < "$script_dir/vnc-refresh.patch"
 patch -d "$source" -p1 < "$script_dir/uml-virtio-gpu.patch"
-install -m644 "$script_dir/uml-virtio-gpu.inc.c" "$source/contrib/vhost-user-gpu/"
+patch -d "$source" -p1 < "$script_dir/uml-virgl.patch"
+install -m644 "$script_dir/uml-virtio-gpu.inc.c" "$script_dir/uml-framebuffer.inc.c" \
+    "$script_dir/uml-virgl.inc.c" \
+    "$source/contrib/vhost-user-gpu/"
 
 cd "$work"
 "$source/configure" \
@@ -22,6 +25,7 @@ cd "$work"
     --cross-prefix="$(dirname "$(command -v llvm-ar)")/llvm-" \
     --target-list=aarch64-softmmu --without-default-features --enable-tcg \
     --enable-fdt=internal --enable-slirp --enable-pixman --enable-vnc --enable-vhost-user \
+    --enable-virglrenderer \
     --extra-cflags=-DUBUNTUVM_UML_GPU \
     --enable-pie --disable-tools --disable-docs \
     --disable-debug-info --disable-install-blobs --with-coroutine=sigaltstack

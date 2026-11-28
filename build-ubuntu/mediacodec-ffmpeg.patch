@@ -1,0 +1,89 @@
+diff --git a/libavcodec/decode.c b/libavcodec/decode.c
+--- a/libavcodec/decode.c
++++ b/libavcodec/decode.c
+@@ -50,8 +50,12 @@
+ #include "refstruct.h"
+ #include "thread.h"
+ 
++#include "ubuntuvm_mediacodec.inc.c"
++
+ typedef struct DecodeContext {
+     AVCodecInternal avci;
++    UmlMediaCodec *uml_codec;
++    int uml_codec_checked;
+ 
+     /* to prevent infinite loop on errors when draining */
+     int nb_draining_errors;
+@@ -722,6 +726,16 @@
+     if (avpkt && !avpkt->size && avpkt->data)
+         return AVERROR(EINVAL);
+ 
++    if (!dc->uml_codec_checked && avpkt && avpkt->size) {
++        dc->uml_codec_checked = 1;
++        dc->uml_codec = uml_codec_open(avctx);
++    }
++    if (dc->uml_codec) {
++        ret = uml_codec_send(avctx, dc->uml_codec, avpkt);
++        if (ret != AVERROR_EXTERNAL || dc->uml_codec->submitted)
++            return ret;
++        uml_codec_close(&dc->uml_codec);
++    }
+     if (avpkt && (avpkt->data || avpkt->side_data_elems)) {
+         if (!AVPACKET_IS_EMPTY(avci->buffer_pkt))
+             return AVERROR(EAGAIN);
+@@ -801,6 +815,9 @@
+ 
+     if (!avcodec_is_open(avctx) || !av_codec_is_decoder(avctx->codec))
+         return AVERROR(EINVAL);
++
++    if (decode_ctx(avci)->uml_codec)
++        return uml_codec_receive(avctx, decode_ctx(avci)->uml_codec, frame);
+ 
+     if (avci->buffer_frame->buf[0]) {
+         av_frame_move_ref(frame, avci->buffer_frame);
+@@ -1870,6 +1887,9 @@
+     AVCodecInternal *avci = avctx->internal;
+     DecodeContext     *dc = decode_ctx(avci);
+ 
++    if (dc->uml_codec && uml_codec_flush(dc->uml_codec))
++        uml_codec_close(&dc->uml_codec);
++
+     av_packet_unref(avci->last_pkt_props);
+     av_packet_unref(avci->in_pkt);
+ 
+@@ -1882,6 +1902,11 @@
+     dc->draining_started   = 0;
+ }
+ 
++void ff_decode_close_bridge(AVCodecContext *avctx)
++{
++    uml_codec_close(&decode_ctx(avctx->internal)->uml_codec);
++}
++
+ AVCodecInternal *ff_decode_internal_alloc(void)
+ {
+     return av_mallocz(sizeof(DecodeContext));
+diff --git a/libavcodec/decode.h b/libavcodec/decode.h
+--- a/libavcodec/decode.h
++++ b/libavcodec/decode.h
+@@ -25,6 +25,8 @@
+ #include "libavutil/hwcontext.h"
+ 
+ #include "avcodec.h"
++
++void ff_decode_close_bridge(AVCodecContext *avctx);
+ 
+ /**
+  * This struct stores per-frame lavc-internal data and is attached to it via
+diff --git a/libavcodec/avcodec.c b/libavcodec/avcodec.c
+--- a/libavcodec/avcodec.c
++++ b/libavcodec/avcodec.c
+@@ -446,6 +446,8 @@
+             avci->frame_thread_encoder && avctx->thread_count > 1) {
+             ff_frame_thread_encoder_free(avctx);
+         }
++        if (av_codec_is_decoder(avctx->codec))
++            ff_decode_close_bridge(avctx);
+         if (HAVE_THREADS && avci->thread_ctx)
+             ff_thread_free(avctx);
+         if (avci->needs_close && ffcodec(avctx->codec)->close)

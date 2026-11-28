@@ -13,13 +13,13 @@ import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.PointerIcon;
-import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
+import android.widget.FrameLayout;
 
-final class DesktopView extends View implements InputManager.InputDeviceListener {
+final class DesktopView extends FrameLayout implements InputManager.InputDeviceListener {
     private static final float TOUCHPAD_GAIN = 1.5f;
     private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final RectF image = new RectF();
@@ -27,6 +27,7 @@ final class DesktopView extends View implements InputManager.InputDeviceListener
     private final SparseIntArray heldKeys = new SparseIntArray();
     private final InputManager inputManager;
     private final TouchpadGesture touchpad;
+    private final SharedFramebufferView sharedDisplay;
     private RfbSession session;
     private RfbSession.Cursor cursor;
     private boolean mouseConnected;
@@ -43,6 +44,8 @@ final class DesktopView extends View implements InputManager.InputDeviceListener
         setFocusableInTouchMode(true);
         setContentDescription(context.getText(R.string.vm_desktop));
         setBackgroundColor(0xff100f11);
+        sharedDisplay = BuildConfig.HAS_UML ? new SharedFramebufferView(context) : null;
+        if (sharedDisplay != null) addView(sharedDisplay, new LayoutParams(-1, -1));
     }
 
     @Override
@@ -107,6 +110,8 @@ final class DesktopView extends View implements InputManager.InputDeviceListener
                         : PointerIcon.getSystemIcon(getContext(), PointerIcon.TYPE_NULL));
                 postInvalidateOnAnimation();
             }
+        }), sharedDisplay, enabled -> post(() -> {
+            if (session == opening[0]) sharedDisplay.setVisibility(enabled ? VISIBLE : INVISIBLE);
         }));
         session = opening[0];
         session.start(connector, () -> post(() -> {
@@ -121,6 +126,7 @@ final class DesktopView extends View implements InputManager.InputDeviceListener
         touchpadStream = false;
         if (session != null) session.close();
         session = null;
+        if (sharedDisplay != null) sharedDisplay.setVisibility(INVISIBLE);
         cursor = null;
         pointerX = pointerY = 0.5f;
         image.setEmpty();
@@ -130,11 +136,11 @@ final class DesktopView extends View implements InputManager.InputDeviceListener
     }
 
     @Override
-    protected void onDraw(Canvas canvas) {
-        super.onDraw(canvas);
-        if (session == null) return;
+    protected void dispatchDraw(Canvas canvas) {
         boolean firstDraw = image.isEmpty();
-        session.draw(canvas, image, paint, getWidth(), getHeight());
+        if (session != null) session.draw(canvas, image, paint, getWidth(), getHeight());
+        if (sharedDisplay != null) sharedDisplay.fit(image);
+        super.dispatchDraw(canvas);
         if (firstDraw && !image.isEmpty()) setPointerIcon(getPointerIcon());
         if (showTouchCursor && cursor != null && !image.isEmpty()) {
             float x = image.left + pointerX * (image.width() - 1) - cursor.hotspotX();
