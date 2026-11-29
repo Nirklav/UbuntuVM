@@ -79,7 +79,7 @@ final class TouchpadGesture {
         startX = previousX = event.getX();
         startY = previousY = event.getY();
         long interval = event.getEventTime() - lastTapTime;
-        dragOnMove = lastTapTime >= 0 && interval <= ViewConfiguration.getDoubleTapTimeout()
+        dragOnMove = lastTapTime >= 0 && interval >= 0 && interval <= ViewConfiguration.getDoubleTapTimeout()
                 && near(startX, startY, lastTapX, lastTapY, doubleTapSlop);
         lastTapTime = -1;
         phase = Phase.MOVE;
@@ -132,26 +132,26 @@ final class TouchpadGesture {
 
     private boolean finish(MotionEvent event) {
         Phase completed = phase;
-        boolean clicked = tap && (completed == Phase.MOVE || completed == Phase.FINISH_TWO_FINGER_TAP)
+        boolean tapped = tap && (completed == Phase.MOVE || completed == Phase.FINISH_TWO_FINGER_TAP)
                 && near(event.getX(), event.getY(), startX, startY, touchSlop)
                 && event.getEventTime() - event.getDownTime() < ViewConfiguration.getLongPressTimeout();
         cancel();
-        if (clicked) {
-            int button = completed == Phase.MOVE ? LEFT : RIGHT;
-            pointer.send(0, 0, button, 0);
-            pointer.send(0, 0, 0, 0);
-            if (button == LEFT) {
-                lastTapTime = event.getEventTime();
-                lastTapX = event.getX();
-                lastTapY = event.getY();
-            }
+        if (!tapped) return false;
+        int button = completed == Phase.MOVE ? LEFT : RIGHT;
+        pointer.send(0, 0, button, 0);
+        pointer.send(0, 0, 0, 0);
+        if (button == LEFT) {
+            lastTapTime = event.getEventTime();
+            lastTapX = event.getX();
+            lastTapY = event.getY();
         }
-        return clicked;
+        return true;
     }
 
     void cancel() {
         if (dragging) pointer.send(0, 0, 0, 0);
         dragging = false;
+        dragOnMove = false;
         phase = Phase.IDLE;
         lastTapTime = -1;
     }

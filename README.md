@@ -21,7 +21,7 @@ The translucent button on the right edge of the desktop opens the VM controls. U
 
 With a mouse or trackpad, the pointer uses Ubuntu's cursor shape over the desktop and the Android cursor over the VM controls.
 
-When no mouse or trackpad is connected, the touchscreen works as a touchpad. Swipe with one finger to move the pointer, tap to click, and tap with two fingers to right-click. Swipe vertically with two fingers to scroll. To drag, tap once, then touch again and move your finger while holding it down.
+The touchscreen works as a touchpad. Swipe with one finger to move the pointer relative to its current position. Tap to left-click, double-tap to double-click, or tap with two fingers to right-click. Swipe vertically with two fingers to scroll. To select text or drag an item, tap once, then touch again and move your finger while holding it down.
 
 To type with the Android keyboard, select the text field in Ubuntu and choose **Show keyboard** in the VM controls. Choose **Hide keyboard** to restore the full desktop area.
 

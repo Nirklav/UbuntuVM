@@ -3,6 +3,7 @@ package dev.ubuntuvm.app;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.hardware.input.InputManager;
@@ -21,7 +22,10 @@ import android.widget.FrameLayout;
 
 final class DesktopView extends FrameLayout implements InputManager.InputDeviceListener {
     private static final float TOUCHPAD_GAIN = 1.5f;
+    private static final int NO_MOUSE = -1;
     private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
+    private final Paint fallbackCursorPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Path fallbackCursor = new Path();
     private final RectF image = new RectF();
     private final RectF cursorArea = new RectF();
     private final SparseIntArray heldKeys = new SparseIntArray();
@@ -30,17 +34,25 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
     private final SharedFramebufferView sharedDisplay;
     private RfbSession session;
     private RfbSession.Cursor cursor;
-    private boolean mouseConnected;
-    private boolean touchpadStream;
-    private boolean showTouchCursor;
+    private int mouseDeviceId = NO_MOUSE;
     private float pointerX = 0.5f;
     private float pointerY = 0.5f;
 
     DesktopView(Context context) {
         super(context);
         inputManager = context.getSystemService(InputManager.class);
-        touchpad = new TouchpadGesture(ViewConfiguration.get(context),
-                context.getResources().getDisplayMetrics().density, this::sendTouchpadPointer);
+        float density = context.getResources().getDisplayMetrics().density;
+        touchpad = new TouchpadGesture(ViewConfiguration.get(context), density, this::sendTouchpadPointer);
+        fallbackCursor.moveTo(0, 0);
+        fallbackCursor.lineTo(0, 16 * density);
+        fallbackCursor.lineTo(4 * density, 12 * density);
+        fallbackCursor.lineTo(7 * density, 18 * density);
+        fallbackCursor.lineTo(10 * density, 16.5f * density);
+        fallbackCursor.lineTo(7 * density, 10.5f * density);
+        fallbackCursor.lineTo(13 * density, 10.5f * density);
+        fallbackCursor.close();
+        fallbackCursorPaint.setStrokeWidth(1.5f * density);
+        fallbackCursorPaint.setStrokeJoin(Paint.Join.ROUND);
         setFocusableInTouchMode(true);
         setContentDescription(context.getText(R.string.vm_desktop));
         setBackgroundColor(0xff100f11);
@@ -52,51 +64,29 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
         inputManager.registerInputDeviceListener(this, null);
-        updateMouseConnection();
     }
 
     @Override
     protected void onDetachedFromWindow() {
         inputManager.unregisterInputDeviceListener(this);
         touchpad.cancel();
+        mouseDeviceId = NO_MOUSE;
         super.onDetachedFromWindow();
     }
 
     @Override
-    public void onInputDeviceAdded(int id) {
-        updateMouseConnection();
-    }
+    public void onInputDeviceAdded(int id) {}
 
     @Override
     public void onInputDeviceRemoved(int id) {
-        updateMouseConnection();
+        if (id == mouseDeviceId) useMouse(NO_MOUSE);
     }
 
     @Override
-    public void onInputDeviceChanged(int id) {
-        updateMouseConnection();
-    }
-
-    private void updateMouseConnection() {
-        boolean connected = false;
-        for (int id : inputManager.getInputDeviceIds()) {
-            InputDevice device = inputManager.getInputDevice(id);
-            if (device != null && !device.isVirtual() && (device.supportsSource(InputDevice.SOURCE_MOUSE)
-                    || device.supportsSource(InputDevice.SOURCE_TOUCHPAD))) {
-                connected = true;
-                break;
-            }
-        }
-        if (mouseConnected != connected) {
-            mouseConnected = connected;
-            touchpad.cancel();
-            showTouchCursor(!connected);
-        }
-    }
+    public void onInputDeviceChanged(int id) {}
 
     void connect(RfbSession.Connector connector, Runnable frameReady, Runnable failed) {
         if (session != null) return;
-        showTouchCursor(!mouseConnected);
         RfbSession[] opening = new RfbSession[1];
         opening[0] = new RfbSession(this::postInvalidateOnAnimation, () -> post(() -> {
             if (session == opening[0]) {
@@ -116,6 +106,7 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
         session = opening[0];
         session.start(connector, () -> post(() -> {
             if (session != opening[0]) return;
+            if (mouseDeviceId == NO_MOUSE) session.pointer(pointerX, pointerY, 0, 0);
             frameReady.run();
             getContext().getSystemService(InputMethodManager.class).restartInput(this);
         }));
@@ -123,7 +114,7 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
 
     void disconnect() {
         touchpad.cancel();
-        touchpadStream = false;
+        mouseDeviceId = NO_MOUSE;
         if (session != null) session.close();
         session = null;
         if (sharedDisplay != null) sharedDisplay.setVisibility(INVISIBLE);
@@ -142,15 +133,29 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
         if (sharedDisplay != null) sharedDisplay.fit(image);
         super.dispatchDraw(canvas);
         if (firstDraw && !image.isEmpty()) setPointerIcon(getPointerIcon());
-        if (showTouchCursor && cursor != null && !image.isEmpty()) {
-            float x = image.left + pointerX * (image.width() - 1) - cursor.hotspotX();
-            float y = image.top + pointerY * (image.height() - 1) - cursor.hotspotY();
+        if (mouseDeviceId == NO_MOUSE && !image.isEmpty()) drawTouchCursor(canvas);
+    }
+
+    private void drawTouchCursor(Canvas canvas) {
+        float x = image.left + pointerX * (image.width() - 1);
+        float y = image.top + pointerY * (image.height() - 1);
+        int save = canvas.save();
+        canvas.clipRect(image);
+        if (cursor == null) {
+            canvas.translate(x, y);
+            fallbackCursorPaint.setColor(0xff000000);
+            fallbackCursorPaint.setStyle(Paint.Style.STROKE);
+            canvas.drawPath(fallbackCursor, fallbackCursorPaint);
+            fallbackCursorPaint.setColor(0xffffffff);
+            fallbackCursorPaint.setStyle(Paint.Style.FILL);
+            canvas.drawPath(fallbackCursor, fallbackCursorPaint);
+        } else {
+            x -= cursor.hotspotX();
+            y -= cursor.hotspotY();
             cursorArea.set(x, y, x + cursor.bitmap().getWidth(), y + cursor.bitmap().getHeight());
-            int save = canvas.save();
-            canvas.clipRect(image);
             canvas.drawBitmap(cursor.bitmap(), null, cursorArea, paint);
-            canvas.restoreToCount(save);
         }
+        canvas.restoreToCount(save);
     }
 
     @Override
@@ -163,23 +168,16 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
     public boolean onTouchEvent(MotionEvent event) {
         if (session == null || image.isEmpty()) return false;
         requestFocus();
-        int action = event.getActionMasked();
-        boolean touch = event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)
-                && event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER;
-        if (touch && action == MotionEvent.ACTION_DOWN) {
-            touchpadStream = !mouseConnected;
-            showTouchCursor(touchpadStream);
-        }
-        if (touch && touchpadStream) {
+        if (event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)
+                && event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER) {
+            useMouse(NO_MOUSE);
             if (touchpad.onTouchEvent(event)) performClick();
-            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) touchpadStream = false;
             return true;
         }
+        int action = event.getActionMasked();
         int buttons = mouseButtons(event);
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) buttons = 0;
-        else if (touch) buttons = 1;
         sendAbsolutePointer(event, buttons, 0);
-        if (touch && action == MotionEvent.ACTION_UP) performClick();
         return true;
     }
 
@@ -228,10 +226,13 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
 
     private void sendAbsolutePointer(MotionEvent event, int buttons, int wheel) {
         touchpad.cancel();
-        showTouchCursor(false);
+        if (event.isFromSource(InputDevice.SOURCE_MOUSE) || event.isFromSource(InputDevice.SOURCE_TOUCHPAD)) {
+            useMouse(event.getDeviceId());
+        }
         pointerX = clamp((event.getX() - image.left) / image.width());
         pointerY = clamp((event.getY() - image.top) / image.height());
         session.pointer(pointerX, pointerY, buttons, wheel);
+        if (mouseDeviceId == NO_MOUSE) postInvalidateOnAnimation();
     }
 
     private void sendTouchpadPointer(float dx, float dy, int buttons, int wheel) {
@@ -242,10 +243,10 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
         if (dx != 0 || dy != 0) postInvalidateOnAnimation();
     }
 
-    private void showTouchCursor(boolean visible) {
-        if (showTouchCursor == visible) return;
-        showTouchCursor = visible;
-        postInvalidateOnAnimation();
+    private void useMouse(int deviceId) {
+        boolean wasUsingMouse = mouseDeviceId != NO_MOUSE;
+        mouseDeviceId = deviceId;
+        if (wasUsingMouse != (deviceId != NO_MOUSE)) postInvalidateOnAnimation();
     }
 
     private static float clamp(float coordinate) {
