@@ -1,0 +1,28 @@
+diff --git a/arch/um/drivers/vector_kern.c b/arch/um/drivers/vector_kern.c
+--- a/arch/um/drivers/vector_kern.c
++++ b/arch/um/drivers/vector_kern.c
+@@ -1163,6 +1163,8 @@ static int vector_poll(struct napi_struct *napi, int budget)
+ 
+ 	if ((vp->options & VECTOR_TX) != 0)
+ 		tx_enqueued = (vector_send(vp->tx_queue) > 0);
++	if (!budget)
++		return 0;
+ 	spin_lock(&vp->rx_queue->head_lock);
+ 	if ((vp->options & VECTOR_RX) > 0)
+ 		err = vector_mmsg_rx(vp, budget);
+@@ -1174,10 +1176,12 @@ static int vector_poll(struct napi_struct *napi, int budget)
+ 	if (err > 0)
+ 		work_done += err;
+ 
+-	if (tx_enqueued || err > 0)
+-		napi_schedule(napi);
+-	if (work_done <= budget)
++	/* The NAPI core repolls when the receive budget is exhausted. */
++	if (work_done < budget) {
++		if (tx_enqueued || err > 0)
++			napi_schedule(napi);
+ 		napi_complete_done(napi, work_done);
++	}
+ 	return work_done;
+ }
+ 

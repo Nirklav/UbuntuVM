@@ -29,7 +29,8 @@ if ! git -C "$tree" rev-parse --verify HEAD >/dev/null 2>&1; then
     git -C "$tree" checkout --detach FETCH_HEAD
 fi
 test "$(git -C "$tree" rev-parse HEAD)" = "$revision"
-for patch in android-physmem.patch mconsole-poweroff.patch arm64-guest-instruction-pointer.patch console-vt.patch mediacodec.patch; do
+for patch in android-physmem.patch mconsole-poweroff.patch arm64-guest-instruction-pointer.patch \
+        console-vt.patch mediacodec.patch vector-napi-budget.patch; do
     source_patch="$project/build-uml/$patch"
     if git -C "$tree" apply --check "$source_patch"; then
         git -C "$tree" apply "$source_patch"
