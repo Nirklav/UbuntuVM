@@ -100,8 +100,8 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
                         : PointerIcon.getSystemIcon(getContext(), PointerIcon.TYPE_NULL));
                 postInvalidateOnAnimation();
             }
-        }), sharedDisplay, enabled -> post(() -> {
-            if (session == opening[0]) sharedDisplay.setVisibility(enabled ? VISIBLE : INVISIBLE);
+        }), sharedDisplay, mode -> post(() -> {
+            if (session == opening[0]) sharedDisplay.show(mode);
         }));
         session = opening[0];
         session.start(connector, () -> post(() -> {
@@ -117,7 +117,7 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
         mouseDeviceId = NO_MOUSE;
         if (session != null) session.close();
         session = null;
-        if (sharedDisplay != null) sharedDisplay.setVisibility(INVISIBLE);
+        if (sharedDisplay != null) sharedDisplay.show(null);
         cursor = null;
         pointerX = pointerY = 0.5f;
         image.setEmpty();

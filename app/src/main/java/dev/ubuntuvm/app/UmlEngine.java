@@ -27,24 +27,24 @@ final class UmlEngine implements VmEngine {
         File nativeDirectory = new File(context.getApplicationInfo().nativeLibraryDir);
         File launcher = new File(nativeDirectory, "libubuntuvm-launcher.so");
         File program = new File(nativeDirectory, "libuml-supervisor.so");
-        File router = new File(nativeDirectory, "libqemu-system-aarch64.so");
+        File router = new File(nativeDirectory, "libuml-network.so");
+        File graphics = new File(nativeDirectory, "libuml-graphics.so");
         File kernel = new File(nativeDirectory, "libuml-kernel.so");
         File stub = new File(nativeDirectory, "libuml-stub.so");
-        for (File executable : List.of(launcher, program, router, kernel, stub)) {
+        for (File executable : List.of(launcher, program, router, graphics, kernel, stub)) {
             if (!executable.canExecute()) throw new StartupException(R.string.vm_uml_runtime_missing);
         }
 
         Files.createDirectories(directory.toPath());
         File disk = GuestRuntime.prepareDisk(context);
-        GuestRuntime.installBootAsset(context, directory, "keymaps/en-us");
-        for (String path : List.of("desktop.sock", "scanout.sock", "framebuffer.sock", "virtio-gpu.sock",
+        for (String path : List.of("desktop.sock", "framebuffer.sock", "virtio-gpu.sock",
                 "guest/mconsole", "guest/pid")) {
             Files.deleteIfExists(directory.toPath().resolve(path));
         }
 
         List<String> arguments = new ArrayList<>(List.of(
                 launcher.getAbsolutePath(), program.getAbsolutePath(), router.getAbsolutePath(),
-                kernel.getAbsolutePath(), new File(directory, "desktop.sock").getAbsolutePath(),
+                graphics.getAbsolutePath(), kernel.getAbsolutePath(),
                 "stub_exe=" + stub.getAbsolutePath(), "mem=2048M", "ubd0=" + disk.getAbsolutePath(),
                 "root=/dev/ubda", "rw", "seccomp=auto", "con=null", "con0=null,fd:1",
                 "uml_dir=" + directory.getAbsolutePath(), "umid=guest"));
@@ -67,7 +67,7 @@ final class UmlEngine implements VmEngine {
     public LocalSocket connectDesktop(DesktopChannel channel) throws IOException {
         return switch (channel) {
             case INPUT -> GuestRuntime.connect(new File(directory, "desktop.sock"));
-            case SCANOUT -> GuestRuntime.connect(new File(directory, "scanout.sock"));
+            case SCANOUT -> throw new IOException("UML uses the shared framebuffer for display.");
             case FRAMEBUFFER -> GuestRuntime.connect(new File(directory, "framebuffer.sock"),
                     LocalSocket.SOCKET_SEQPACKET);
         };

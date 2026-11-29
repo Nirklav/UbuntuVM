@@ -93,13 +93,7 @@ static int local_listener(const char *path, int type)
 int main(int argc, char **argv)
 {
     if (argc < 5) {
-        fputs("Usage: supervisor ROUTER KERNEL DESKTOP_SOCKET KERNEL_ARGS...\n", stderr);
-        return 2;
-    }
-    char user[256];
-    if (snprintf(user, sizeof(user), "user,id=net,ipv6=off,hostfwd=unix:%s-:5900",
-            argv[3]) >= (int)sizeof(user)) {
-        fputs("Desktop socket path is too long.\n", stderr);
+        fputs("Usage: supervisor NETWORK GRAPHICS KERNEL KERNEL_ARGS...\n", stderr);
         return 2;
     }
     sigset_t signals;
@@ -126,37 +120,49 @@ int main(int argc, char **argv)
         return 1;
     }
     int framebuffer = local_listener(FRAMEBUFFER_SOCKET, SOCK_SEQPACKET);
-    if (framebuffer < 0) perror("UML framebuffer socket, using RFB");
+    if (framebuffer < 0) {
+        perror("UML framebuffer socket");
+        return 1;
+    }
 
     pid_t parent = getpid();
     pid_t router = fork();
     if (router == 0) {
         close(network[0]);
         prepare_child(parent, network[1]);
-        if (fcntl(display, F_SETFD, 0) < 0 ||
-                (framebuffer >= 0 && fcntl(framebuffer, F_SETFD, 0) < 0)) {
-            perror("UML GPU listener fd");
-            _exit(127);
-        }
-        char dgram[80];
-        char gpu[80];
-        snprintf(dgram, sizeof(dgram), "dgram,id=link,local.type=fd,local.str=%d", network[1]);
-        snprintf(gpu, sizeof(gpu), "uml-virtio-gpu,listener-fd=%d,framebuffer-fd=%d,virgl=on",
-                 display, framebuffer);
-        execl(argv[1], argv[1], "-machine", "none", "-nodefaults", "-display", "none",
-                "-L", ".", "-device", gpu, "-vnc", "unix:scanout.sock",
-                "-serial", "none", "-monitor", "none", "-netdev", user, "-netdev", dgram,
-                "-netdev", "hubport,id=internet,hubid=0,netdev=net",
-                "-netdev", "hubport,id=guest,hubid=0,netdev=link", (char *)NULL);
+        char link_fd[16];
+        snprintf(link_fd, sizeof(link_fd), "%d", network[1]);
+        execl(argv[1], argv[1], link_fd, (char *)NULL);
         perror("UML network router");
         _exit(127);
     }
-    close(display);
-    if (framebuffer >= 0) close(framebuffer);
     if (router < 0) {
         perror("UML router fork");
         return 1;
     }
+
+    pid_t graphics = fork();
+    if (graphics == 0) {
+        prepare_child(parent, display);
+        if (fcntl(framebuffer, F_SETFD, 0) < 0) {
+            perror("UML framebuffer listener fd");
+            _exit(127);
+        }
+        char display_fd[16], framebuffer_fd[16];
+        snprintf(display_fd, sizeof(display_fd), "%d", display);
+        snprintf(framebuffer_fd, sizeof(framebuffer_fd), "%d", framebuffer);
+        execl(argv[2], argv[2], display_fd, framebuffer_fd, (char *)NULL);
+        perror("UML graphics backend");
+        _exit(127);
+    }
+    close(display);
+    close(framebuffer);
+    if (graphics < 0) {
+        perror("UML graphics fork");
+        terminate(router);
+        return 1;
+    }
+
     pid_t guest = fork();
     if (guest == 0) {
         close(network[1]);
@@ -164,7 +170,7 @@ int main(int argc, char **argv)
         char net[64];
         snprintf(net, sizeof(net), "vec0:transport=fd,fd=%d", network[0]);
         char *arguments[argc + 3];
-        arguments[0] = argv[2];
+        arguments[0] = argv[3];
         arguments[1] = net;
         arguments[2] = "virtio_uml.device=" GPU_SOCKET ":16";
         arguments[3] = "ubuntuvm.display=virtio-gpu";
@@ -173,7 +179,7 @@ int main(int argc, char **argv)
         for (int i = 4; i < argc; i++)
             arguments[i + 2] = argv[i];
         arguments[argc + 2] = NULL;
-        execv(argv[2], arguments);
+        execv(argv[3], arguments);
         perror("UML kernel");
         _exit(127);
     }
@@ -182,20 +188,28 @@ int main(int argc, char **argv)
     if (guest < 0) {
         perror("UML guest fork");
         terminate(router);
+        terminate(graphics);
         return 1;
     }
 
-    int status = 0, router_status = 0, poweroff_sent = 0;
+    int status = 0, backend_status = 0, poweroff_sent = 0;
     int64_t deadline = 0;
     struct pollfd input = { .fd = STDIN_FILENO, .events = POLLIN };
     for (;;) {
         if (collect(guest, &status)) {
             terminate(router);
-            return WIFEXITED(status) && router > 0 ? WEXITSTATUS(status) : 1;
+            terminate(graphics);
+            return WIFEXITED(status) && router > 0 && graphics > 0 ? WEXITSTATUS(status) : 1;
         }
-        if (router > 0 && collect(router, &router_status)) {
+        if (router > 0 && collect(router, &backend_status)) {
             fputs("UML network router exited.\n", stderr);
             router = -1;
+            if (!deadline)
+                deadline = milliseconds() + 15000;
+        }
+        if (graphics > 0 && collect(graphics, &backend_status)) {
+            fputs("UML graphics backend exited.\n", stderr);
+            graphics = -1;
             if (!deadline)
                 deadline = milliseconds() + 15000;
         }
@@ -220,5 +234,6 @@ int main(int argc, char **argv)
     fputs("UML shutdown timed out.\n", stderr);
     terminate(guest);
     terminate(router);
+    terminate(graphics);
     return 1;
 }

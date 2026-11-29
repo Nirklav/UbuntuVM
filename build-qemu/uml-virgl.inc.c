@@ -4,17 +4,224 @@
 #include <epoxy/gl.h>
 #include <virglrenderer.h>
 
+#ifdef __ANDROID__
+#include <android/hardware_buffer.h>
+
+typedef struct UmlHardwareSlot {
+    UmlFramebuffer *fb;
+    AHardwareBuffer *buffer;
+    GLuint texture;
+    GLuint fbo;
+    pixman_box32_t dirty;
+    guint release_watch;
+    int release_fd;
+    bool sent_handle;
+    bool busy;
+} UmlHardwareSlot;
+#endif
+
 typedef struct UmlVirgl {
     EGLDisplay display;
     EGLConfig config;
     EGLSurface surface;
     EGLContext base;
-    QEMUTimer *poll;
+    guint poll;
     GLuint read_fbo;
     uint32_t *pixels;
     size_t pixel_count;
     bool logged_read_error;
+    bool hardware_available;
+#ifdef __ANDROID__
+    EGLClientBuffer (*get_native_client_buffer)(const AHardwareBuffer *);
+    UmlHardwareSlot slots[UML_DISPLAY_BUFFER_COUNT];
+    uint32_t generation;
+    bool logged_hardware_frame;
+#endif
 } UmlVirgl;
+
+#ifdef __ANDROID__
+static void uml_virgl_drop_buffers(VuGpu *gpu)
+{
+    UmlVirgl *gl = gpu->uml_gl;
+    if (!gl || !gl->hardware_available) return;
+
+    virgl_renderer_force_ctx_0();
+    for (unsigned i = 0; i < ARRAY_SIZE(gl->slots); i++) {
+        UmlHardwareSlot *slot = &gl->slots[i];
+        if (slot->release_watch) {
+            g_source_remove(slot->release_watch);
+            close(slot->release_fd);
+        }
+        if (slot->buffer) {
+            glDeleteFramebuffers(1, &slot->fbo);
+            glDeleteTextures(1, &slot->texture);
+            AHardwareBuffer_release(slot->buffer);
+        }
+        *slot = (UmlHardwareSlot) { 0 };
+    }
+    if (++gl->generation > INT32_MAX) gl->generation = 1;
+}
+
+static gboolean uml_virgl_buffer_released(gint fd, GIOCondition condition, gpointer opaque)
+{
+    UmlHardwareSlot *slot = opaque;
+    close(fd);
+    slot->release_watch = 0;
+    slot->busy = false;
+    uml_fb_schedule(slot->fb);
+    return G_SOURCE_REMOVE;
+}
+
+static void uml_virgl_release_buffer(UmlFramebuffer *fb, uint32_t generation,
+                                     uint32_t index, int fence)
+{
+    UmlVirgl *gl = fb->gpu->uml_gl;
+    if (fb->hardware && generation == gl->generation && index < ARRAY_SIZE(gl->slots)) {
+        UmlHardwareSlot *slot = &gl->slots[index];
+        if (slot->busy && !slot->release_watch) {
+            if (fence >= 0) {
+                slot->release_fd = fence;
+                slot->release_watch = g_unix_fd_add(fence, G_IO_IN | G_IO_HUP | G_IO_ERR,
+                                                     uml_virgl_buffer_released, slot);
+            } else {
+                slot->busy = false;
+                uml_fb_schedule(fb);
+            }
+            return;
+        }
+    }
+    if (fence >= 0) close(fence);
+}
+
+static bool uml_virgl_allocate_slot(UmlVirgl *gl, UmlHardwareSlot *slot, UmlFramebuffer *fb)
+{
+    const AHardwareBuffer_Desc desc = {
+        .width = fb->width, .height = fb->height, .layers = 1,
+        .format = AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM,
+        .usage = AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER |
+                 AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
+                 AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY,
+    };
+    if (AHardwareBuffer_allocate(&desc, &slot->buffer)) return false;
+
+    EGLClientBuffer native = gl->get_native_client_buffer(slot->buffer);
+    if (!native) return false;
+    EGLImageKHR image = eglCreateImageKHR(gl->display, EGL_NO_CONTEXT,
+                                          EGL_NATIVE_BUFFER_ANDROID, native, NULL);
+    if (image == EGL_NO_IMAGE_KHR) return false;
+
+    GLint texture;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
+    glGenTextures(1, &slot->texture);
+    glBindTexture(GL_TEXTURE_2D, slot->texture);
+    glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, image);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    eglDestroyImageKHR(gl->display, image);
+    glGenFramebuffers(1, &slot->fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, slot->fbo);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                           GL_TEXTURE_2D, slot->texture, 0);
+    slot->fb = fb;
+    return glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE &&
+           glGetError() == GL_NO_ERROR;
+}
+
+static UmlBufferResult uml_virgl_send_buffer(UmlFramebuffer *fb, uint32_t frame[8])
+{
+    VuGpu *gpu = fb->gpu;
+    UmlVirgl *gl = gpu->uml_gl;
+    const struct virtio_gpu_scanout *scanout = &gpu->scanout[0];
+    struct virgl_renderer_resource_info info;
+    unsigned index;
+    for (index = 0; index < ARRAY_SIZE(gl->slots); index++) {
+        if (!gl->slots[index].busy) break;
+    }
+    if (index == ARRAY_SIZE(gl->slots)) return UML_BUFFER_BUSY;
+
+    if (virgl_renderer_resource_get_info(scanout->resource_id, &info) || !info.tex_id) {
+        return UML_BUFFER_UNSUPPORTED;
+    }
+    virgl_renderer_force_ctx_0();
+    UmlHardwareSlot *slot = &gl->slots[index];
+    pixman_box32_t damage = slot->buffer ? uml_fb_union(slot->dirty, fb->dirty)
+        : (pixman_box32_t) { 0, 0, fb->width, fb->height };
+    GLint read, draw;
+    glGetError();
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+    bool usable = slot->buffer || uml_virgl_allocate_slot(gl, slot, fb);
+    if (usable) {
+        if (!gl->read_fbo) glGenFramebuffers(1, &gl->read_fbo);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, gl->read_fbo);
+        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                               GL_TEXTURE_2D, info.tex_id, 0);
+        usable = glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+        if (usable) {
+            glReadBuffer(GL_COLOR_ATTACHMENT0);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, slot->fbo);
+            GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
+            if (scissor) glDisable(GL_SCISSOR_TEST);
+            bool flip = info.flags & VIRTIO_GPU_RESOURCE_FLAG_Y_0_TOP;
+            GLint origin_y = flip ? info.height - scanout->y : scanout->y;
+            GLint top = origin_y + (flip ? -damage.y1 : damage.y1);
+            GLint bottom = origin_y + (flip ? -damage.y2 : damage.y2);
+            glBlitFramebuffer(scanout->x + damage.x1, top, scanout->x + damage.x2, bottom,
+                              damage.x1, damage.y1, damage.x2, damage.y2,
+                              GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            if (scissor) glEnable(GL_SCISSOR_TEST);
+            usable = glGetError() == GL_NO_ERROR;
+        }
+        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                               GL_TEXTURE_2D, 0, 0);
+    }
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, read);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw);
+    if (!usable) return UML_BUFFER_UNSUPPORTED;
+
+    EGLSyncKHR sync = eglCreateSyncKHR(gl->display, EGL_SYNC_NATIVE_FENCE_ANDROID, NULL);
+    if (sync == EGL_NO_SYNC_KHR) return UML_BUFFER_UNSUPPORTED;
+    glFlush();
+    int fence = eglDupNativeFenceFDANDROID(gl->display, sync);
+    eglDestroySyncKHR(gl->display, sync);
+    if (fence < 0) return UML_BUFFER_UNSUPPORTED;
+
+    frame[2] = cpu_to_be32((uint32_t)UML_DISPLAY_HARDWARE_FRAME);
+    frame[3] = cpu_to_be32(gl->generation);
+    frame[4] = cpu_to_be32(index);
+    frame[5] = cpu_to_be32(slot->sent_handle ? 0 : UML_DISPLAY_NEW_BUFFER);
+    ssize_t sent = uml_display_send(fb->client, frame, 8 * sizeof(*frame), fence);
+    close(fence);
+    if (sent != (ssize_t)(8 * sizeof(*frame)) ||
+        (!slot->sent_handle && AHardwareBuffer_sendHandleToUnixSocket(slot->buffer, fb->client))) {
+        return UML_BUFFER_SOCKET_ERROR;
+    }
+    slot->sent_handle = slot->busy = true;
+    slot->dirty = (pixman_box32_t) { 0 };
+    for (unsigned other = 0; other < ARRAY_SIZE(gl->slots); other++) {
+        if (other != index && gl->slots[other].buffer) {
+            gl->slots[other].dirty = uml_fb_union(gl->slots[other].dirty, fb->dirty);
+        }
+    }
+    if (!gl->logged_hardware_frame) {
+        info_report("UML VirGL scanout: using AHardwareBuffer");
+        gl->logged_hardware_frame = true;
+    }
+    return UML_BUFFER_SENT;
+}
+#else
+static void uml_virgl_drop_buffers(VuGpu *gpu) {}
+
+static void uml_virgl_release_buffer(UmlFramebuffer *fb, uint32_t generation,
+                                     uint32_t slot, int fence)
+{
+    if (fence >= 0) close(fence);
+}
+
+static UmlBufferResult uml_virgl_send_buffer(UmlFramebuffer *fb, uint32_t frame[8])
+{
+    return UML_BUFFER_UNSUPPORTED;
+}
+#endif
 
 static virgl_renderer_gl_context uml_virgl_create_context(
     void *opaque, int scanout, struct virgl_renderer_gl_ctx_param *param)
@@ -66,20 +273,22 @@ int uml_virgl_renderer_init(VuGpu *gpu, void (*write_fence)(void *, uint32_t))
     return virgl_renderer_init(gpu, 0, &callbacks);
 }
 
-static void uml_virgl_poll(void *opaque)
+static gboolean uml_virgl_poll(gpointer opaque)
 {
     VuGpu *gpu = opaque;
 
     virgl_renderer_poll();
     if (!QTAILQ_EMPTY(&gpu->fenceq)) {
-        timer_mod(gpu->uml_gl->poll, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 1);
+        return G_SOURCE_CONTINUE;
     }
+    gpu->uml_gl->poll = 0;
+    return G_SOURCE_REMOVE;
 }
 
 void uml_virgl_schedule_poll(VuGpu *gpu)
 {
-    if (!timer_pending(gpu->uml_gl->poll)) {
-        timer_mod(gpu->uml_gl->poll, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 1);
+    if (!gpu->uml_gl->poll) {
+        gpu->uml_gl->poll = g_timeout_add(1, uml_virgl_poll, gpu);
     }
 }
 
@@ -89,7 +298,7 @@ static void uml_virgl_destroy(VuGpu *gpu)
     struct virtio_gpu_ctrl_command *cmd, *next;
 
     if (gpu->virgl_inited) {
-        timer_free(gl->poll);
+        if (gl->poll) g_source_remove(gl->poll);
         virgl_renderer_force_ctx_0();
         glDeleteFramebuffers(1, &gl->read_fbo);
         virgl_renderer_cleanup(gpu);
@@ -148,13 +357,23 @@ static bool uml_virgl_init(VuGpu *gpu)
     bool usable = !uml_virgl_make_current(gpu, 0, context) && epoxy_gl_version() >= 30;
     if (usable) {
         info_report("UML VirGL renderer: %s", (const char *)glGetString(GL_RENDERER));
+#ifdef __ANDROID__
+        gl->get_native_client_buffer = (EGLClientBuffer (*)(const AHardwareBuffer *))
+            eglGetProcAddress("eglGetNativeClientBufferANDROID");
+        gl->hardware_available = gl->get_native_client_buffer &&
+            epoxy_has_egl_extension(gl->display, "EGL_ANDROID_get_native_client_buffer") &&
+            epoxy_has_egl_extension(gl->display, "EGL_ANDROID_image_native_buffer") &&
+            epoxy_has_egl_extension(gl->display, "EGL_KHR_image_base") &&
+            epoxy_has_egl_extension(gl->display, "EGL_ANDROID_native_fence_sync") &&
+            epoxy_has_gl_extension("GL_OES_EGL_image");
+        gl->generation = 1;
+#endif
     }
     uml_virgl_destroy_context(gpu, context);
     if (!usable || !vg_virgl_init(gpu)) {
         uml_virgl_destroy(gpu);
         return false;
     }
-    gl->poll = timer_new_ms(QEMU_CLOCK_REALTIME, uml_virgl_poll, gpu);
     gpu->virgl_inited = true;
     return true;
 }
@@ -187,9 +406,18 @@ uint32_t uml_virgl_set_scanout(VuGpu *gpu, const struct virtio_gpu_set_scanout *
     }
     if (!rect->width || !rect->height || rect->width > UML_GPU_MAX_DIMENSION ||
         rect->height > UML_GPU_MAX_DIMENSION || rect->x > info.width ||
+        (uint64_t)rect->width * rect->height > UML_FB_MAX_PIXELS ||
         rect->width > info.width - rect->x || rect->y > info.height ||
         rect->height > info.height - rect->y) {
         return VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
+    }
+    UmlFramebuffer *fb = uml_gpu_framebuffer(gpu);
+    const struct virtio_gpu_scanout *previous = &gpu->scanout[0];
+    if (fb->hardware && (previous->resource_id != request->resource_id ||
+                         previous->x != rect->x || previous->y != rect->y)) {
+        fb->has_frame = false;
+        fb->readback_needed = false;
+        fb->dirty = (pixman_box32_t) { 0 };
     }
     gpu->scanout[0] = (struct virtio_gpu_scanout) {
         .width = rect->width, .height = rect->height, .x = rect->x, .y = rect->y,
@@ -200,7 +428,7 @@ uint32_t uml_virgl_set_scanout(VuGpu *gpu, const struct virtio_gpu_set_scanout *
         .payload.scanout = { .width = rect->width, .height = rect->height },
     };
     uml_gpu_display_message(gpu, &message);
-    return 0;
+    return uml_gpu_surface(gpu) ? 0 : VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
 }
 
 uint32_t uml_virgl_flush(VuGpu *gpu, const struct virtio_gpu_resource_flush *request)
@@ -213,6 +441,8 @@ uint32_t uml_virgl_flush(VuGpu *gpu, const struct virtio_gpu_resource_flush *req
     if (!scanout->resource_id || scanout->resource_id != request->resource_id) {
         return 0;
     }
+    pixman_image_t *surface = uml_gpu_surface(gpu);
+    if (!surface) return VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
     if (virgl_renderer_resource_get_info(request->resource_id, &info) || !info.tex_id) {
         return VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
     }
@@ -223,6 +453,20 @@ uint32_t uml_virgl_flush(VuGpu *gpu, const struct virtio_gpu_resource_flush *req
         return 0;
     }
     uint32_t width = right - x, height = bottom - y;
+    UmlFramebuffer *fb = uml_gpu_framebuffer(gpu);
+    if (fb->hardware) {
+        fb->readback_needed = true;
+        uml_gpu_display_update(gpu, x - scanout->x, y - scanout->y, width, height);
+        return 0;
+    }
+    if (fb->readback_needed) {
+        x = scanout->x;
+        y = scanout->y;
+        right = x + scanout->width;
+        bottom = y + scanout->height;
+        width = scanout->width;
+        height = scanout->height;
+    }
     size_t count = (size_t)width * height;
     if (count > gl->pixel_count) {
         uint32_t *pixels = g_try_renew(uint32_t, gl->pixels, count);
@@ -291,11 +535,11 @@ uint32_t uml_virgl_flush(VuGpu *gpu, const struct virtio_gpu_resource_flush *req
 
     x -= scanout->x;
     y -= scanout->y;
-    DisplaySurface *surface = qemu_console_surface(gpu->console);
+    uint8_t *data = (uint8_t *)pixman_image_get_data(surface);
+    int stride = pixman_image_get_stride(surface);
     for (uint32_t row = 0; row < height; row++) {
         const uint32_t *source = gl->pixels + (flip ? height - row - 1 : row) * width;
-        uint32_t *destination = (uint32_t *)(surface_data(surface) +
-                                (y + row) * surface_stride(surface)) + x;
+        uint32_t *destination = (uint32_t *)(data + (y + row) * stride) + x;
 
         if (bgra) {
             memcpy(destination, source, width * sizeof(*destination));
@@ -307,6 +551,18 @@ uint32_t uml_virgl_flush(VuGpu *gpu, const struct virtio_gpu_resource_flush *req
             }
         }
     }
+    fb->readback_needed = false;
     uml_gpu_display_update(gpu, x, y, width, height);
     return 0;
+}
+
+static bool uml_virgl_refresh(VuGpu *gpu)
+{
+    const struct virtio_gpu_scanout *scanout = &gpu->scanout[0];
+    const struct virtio_gpu_resource_flush request = {
+        .r = { scanout->x, scanout->y, scanout->width, scanout->height },
+        .resource_id = scanout->resource_id,
+    };
+    virgl_renderer_force_ctx_0();
+    return uml_virgl_flush(gpu, &request) == 0;
 }

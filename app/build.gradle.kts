@@ -26,7 +26,9 @@ val stageUbuntuAssets = tasks.register<Sync>("stageUbuntuAssets") {
 }
 
 val umlRuntime = rootProject.layout.buildDirectory.dir("uml-desktop")
+val umlBackends = qemuRuntime.map { it.dir("uml") }
 val umlNativeFiles = listOf("libuml-kernel.so", "libuml-stub.so", "libuml-supervisor.so", "libuml-framebuffer.so")
+val umlBackendFiles = listOf("libuml-network.so", "libuml-graphics.so")
 
 android {
     namespace = "dev.ubuntuvm.app"
@@ -66,8 +68,9 @@ android {
     if (includeUml) {
         sourceSets.named("main") {
             jniLibs.directories.add(umlRuntime.get().asFile.path)
+            jniLibs.directories.add(umlBackends.get().asFile.path)
         }
-        packaging.jniLibs.keepDebugSymbols += umlNativeFiles.map { "**/$it" }
+        packaging.jniLibs.keepDebugSymbols += (umlNativeFiles + umlBackendFiles).map { "**/$it" }
     }
 }
 
@@ -93,11 +96,13 @@ if (includeVm) {
 if (includeUml) {
     val checkUmlFiles = tasks.register("checkUmlDesktopFiles") {
         doLast {
-            val runtime = umlRuntime.get()
-            val required = umlNativeFiles.map { runtime.dir("arm64-v8a").file(it).asFile }
+            val runtime = umlRuntime.get().dir("arm64-v8a")
+            val backends = umlBackends.get().dir("arm64-v8a")
+            val required = umlNativeFiles.map { runtime.file(it).asFile } +
+                umlBackendFiles.map { backends.file(it).asFile }
             val missing = required.filter { !it.isFile || it.length() == 0L }
             check(missing.isEmpty()) {
-                "Build the UML desktop runtime before assembling.\n" +
+                "Build the UML desktop runtime and Android backends before assembling.\n" +
                         missing.joinToString("\n")
             }
         }

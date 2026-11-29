@@ -1,39 +1,95 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 
 #include "qemu/memfd.h"
+#include "uml-display-protocol.h"
+#include <stdatomic.h>
 
 #define UML_FB_MAX_PIXELS (3840 * 2160)
 #define UML_FB_CURSOR_EDGE 64
 #define UML_FB_CURSOR_BYTES (UML_FB_CURSOR_EDGE * UML_FB_CURSOR_EDGE * 4)
 #define UML_FB_BYTES (UML_FB_CURSOR_BYTES + UML_FB_MAX_PIXELS * 4)
 
-/* The private seqpacket socket sends a UFB1 handshake with the memory fd,
+/* The private seqpacket socket sends a UFB1 or UFB2 handshake with the memory fd,
  * followed by big-endian frame headers. Shared memory holds the native ARGB
  * cursor followed by tightly packed RGBA rows. One byte acknowledges a header
  * and lets the producer write to the mapping again. */
 typedef struct UmlFramebuffer {
-    int32_t listener;
+    VuGpu *gpu;
     int client;
     int memory_fd;
     void *memory;
-    QEMUBH *publish;
-    QemuConsole *console;
-    QEMUCursor *cursor;
+    guint publish;
+    guint watch;
+    guint hardware_timeout;
+    pixman_image_t *surface;
+    uint32_t cursor[UML_FB_CURSOR_EDGE * UML_FB_CURSOR_EDGE];
+    int hot_x, hot_y;
     bool cursor_dirty;
     bool awaiting_ack;
     bool has_frame;
+    bool hardware_available;
+    bool hardware;
+    bool readback_needed;
     int width, height;
     pixman_box32_t dirty;
 } UmlFramebuffer;
+
+typedef enum {
+    UML_BUFFER_SENT,
+    UML_BUFFER_BUSY,
+    UML_BUFFER_UNSUPPORTED,
+    UML_BUFFER_SOCKET_ERROR,
+} UmlBufferResult;
+
+static void uml_virgl_drop_buffers(VuGpu *gpu);
+static void uml_virgl_release_buffer(UmlFramebuffer *fb, uint32_t generation,
+                                     uint32_t slot, int fence);
+static UmlBufferResult uml_virgl_send_buffer(UmlFramebuffer *fb, uint32_t frame[8]);
+static bool uml_virgl_refresh(VuGpu *gpu);
+static void uml_fb_schedule(UmlFramebuffer *fb);
+
+static pixman_box32_t uml_fb_union(pixman_box32_t first, pixman_box32_t second)
+{
+    if (first.x1 == first.x2) return second;
+    return (pixman_box32_t) {
+        MIN(first.x1, second.x1), MIN(first.y1, second.y1),
+        MAX(first.x2, second.x2), MAX(first.y2, second.y2),
+    };
+}
+
+static void uml_fb_disable_hardware(UmlFramebuffer *fb)
+{
+    if (fb->hardware_timeout) {
+        g_source_remove(fb->hardware_timeout);
+        fb->hardware_timeout = 0;
+    }
+    fb->hardware = false;
+    uml_virgl_drop_buffers(fb->gpu);
+    fb->dirty = (pixman_box32_t) { 0, 0, fb->width, fb->height };
+}
+
+static gboolean uml_fb_hardware_timeout(gpointer opaque)
+{
+    UmlFramebuffer *fb = opaque;
+    fb->hardware_timeout = 0;
+    info_report("UML VirGL scanout: hardware buffers were not released, using shared memory");
+    uml_fb_disable_hardware(fb);
+    uml_fb_schedule(fb);
+    return G_SOURCE_REMOVE;
+}
 
 static void uml_fb_disconnect(UmlFramebuffer *fb)
 {
     if (fb->client < 0) {
         return;
     }
-    qemu_set_fd_handler(fb->client, NULL, NULL, NULL);
+    if (fb->watch) {
+        g_source_remove(fb->watch);
+        fb->watch = 0;
+    }
     close(fb->client);
     fb->client = -1;
+    if (fb->hardware) uml_fb_disable_hardware(fb);
     if (fb->memory) {
         qemu_memfd_free(fb->memory, UML_FB_BYTES, fb->memory_fd);
         fb->memory = NULL;
@@ -41,40 +97,43 @@ static void uml_fb_disconnect(UmlFramebuffer *fb)
     fb->awaiting_ack = false;
 }
 
-static void uml_fb_publish(void *opaque)
+static gboolean uml_fb_publish(gpointer opaque)
 {
     UmlFramebuffer *fb = opaque;
+    fb->publish = 0;
+    if (fb->client < 0 || fb->awaiting_ack || !fb->has_frame) {
+        return G_SOURCE_REMOVE;
+    }
+    if (!fb->hardware && fb->readback_needed && !uml_virgl_refresh(fb->gpu)) {
+        return G_SOURCE_REMOVE;
+    }
+
     pixman_box32_t box = fb->dirty;
     int w = box.x2 - box.x1;
     int h = box.y2 - box.y1;
     int hot_x = -2;
     int hot_y = 0;
 
-    if (fb->client < 0 || fb->awaiting_ack || !fb->has_frame ||
-        (!w && !fb->cursor_dirty)) {
-        return;
+    if (!w && !fb->cursor_dirty) {
+        return G_SOURCE_REMOVE;
     }
-    if (w) {
-        DisplaySurface *surface = qemu_console_surface(fb->console);
+    if (w && !fb->hardware) {
         pixman_image_t *image = pixman_image_create_bits(PIXMAN_a8b8g8r8,
             fb->width, fb->height, (uint32_t *)((char *)fb->memory + UML_FB_CURSOR_BYTES),
             fb->width * 4);
 
         if (!image) {
             uml_fb_disconnect(fb);
-            return;
+            return G_SOURCE_REMOVE;
         }
-        pixman_image_composite32(PIXMAN_OP_SRC, surface->image, NULL, image,
+        pixman_image_composite32(PIXMAN_OP_SRC, fb->surface, NULL, image,
                                  box.x1, box.y1, 0, 0, box.x1, box.y1, w, h);
         pixman_image_unref(image);
     }
     if (fb->cursor_dirty) {
-        hot_x = -1;
-        if (fb->cursor) {
-            hot_x = fb->cursor->hot_x;
-            hot_y = fb->cursor->hot_y;
-            memcpy(fb->memory, fb->cursor->data, UML_FB_CURSOR_BYTES);
-        }
+        hot_x = fb->hot_x;
+        hot_y = fb->hot_y;
+        if (hot_x >= 0) memcpy(fb->memory, fb->cursor, sizeof(fb->cursor));
     }
 
     uint32_t frame[] = {
@@ -82,39 +141,93 @@ static void uml_fb_publish(void *opaque)
         cpu_to_be32(box.x1), cpu_to_be32(box.y1), cpu_to_be32(w), cpu_to_be32(h),
         cpu_to_be32(hot_x), cpu_to_be32(hot_y),
     };
-    smp_wmb();
-    if (send(fb->client, frame, sizeof(frame), MSG_NOSIGNAL) != (ssize_t)sizeof(frame)) {
-        uml_fb_disconnect(fb);
-        return;
+    atomic_thread_fence(memory_order_release);
+    bool sent = false;
+    if (w && fb->hardware) {
+        switch (uml_virgl_send_buffer(fb, frame)) {
+        case UML_BUFFER_SENT:
+            if (fb->hardware_timeout) {
+                g_source_remove(fb->hardware_timeout);
+                fb->hardware_timeout = 0;
+            }
+            sent = true;
+            break;
+        case UML_BUFFER_BUSY:
+            if (!fb->hardware_timeout) {
+                fb->hardware_timeout = g_timeout_add_seconds(2, uml_fb_hardware_timeout, fb);
+            }
+            if (!fb->cursor_dirty) return G_SOURCE_REMOVE;
+            memset(&frame[2], 0, 4 * sizeof(frame[0]));
+            w = 0;
+            break;
+        case UML_BUFFER_UNSUPPORTED:
+            info_report("UML VirGL scanout: hardware buffer unavailable, using shared memory");
+            uml_fb_disable_hardware(fb);
+            uml_fb_schedule(fb);
+            return G_SOURCE_REMOVE;
+        case UML_BUFFER_SOCKET_ERROR:
+            uml_fb_disconnect(fb);
+            return G_SOURCE_REMOVE;
+        }
     }
-    fb->dirty = (pixman_box32_t) { 0 };
+    if (!sent && uml_display_send(fb->client, frame, sizeof(frame), -1) != (ssize_t)sizeof(frame)) {
+        uml_fb_disconnect(fb);
+        return G_SOURCE_REMOVE;
+    }
+    if (w) fb->dirty = (pixman_box32_t) { 0 };
     fb->cursor_dirty = false;
     fb->awaiting_ack = true;
+    return G_SOURCE_REMOVE;
 }
 
-static void uml_fb_ack(void *opaque)
+static void uml_fb_schedule(UmlFramebuffer *fb)
+{
+    if (fb->client >= 0 && !fb->awaiting_ack && !fb->publish) {
+        fb->publish = g_idle_add_full(G_PRIORITY_DEFAULT, uml_fb_publish, fb, NULL);
+    }
+}
+
+static gboolean uml_fb_ack(gint fd, GIOCondition condition, gpointer opaque)
 {
     UmlFramebuffer *fb = opaque;
-    uint8_t ack;
-    ssize_t len = recv(fb->client, &ack, sizeof(ack), MSG_TRUNC);
+    union {
+        uint8_t ack;
+        uint32_t release[3];
+    } message;
+    int fence;
+    ssize_t len = uml_display_receive(fd, &message, sizeof(message), &fence);
 
-    if (len < 0 && (errno == EAGAIN || errno == EINTR)) {
-        return;
+    if (len < 0 && errno == EAGAIN) {
+        return G_SOURCE_CONTINUE;
     }
-    if (len != 1 || ack != 1 || !fb->awaiting_ack) {
+    if (len == (ssize_t)sizeof(message.release) &&
+        be32_to_cpu(message.release[0]) == UML_DISPLAY_RELEASE) {
+        uml_virgl_release_buffer(fb, be32_to_cpu(message.release[1]),
+                                 be32_to_cpu(message.release[2]), fence);
+        return G_SOURCE_CONTINUE;
+    }
+    bool fallback = len == 1 && message.ack == UML_DISPLAY_FALLBACK && fb->hardware;
+    if (fence >= 0) close(fence);
+    if (len != 1 || fence >= 0 || !fb->awaiting_ack ||
+        (message.ack != UML_DISPLAY_ACK && !fallback)) {
         uml_fb_disconnect(fb);
-        return;
+        return G_SOURCE_REMOVE;
+    }
+    if (fallback) {
+        info_report("UML VirGL scanout: Android requested shared memory");
+        uml_fb_disable_hardware(fb);
     }
     fb->awaiting_ack = false;
-    qemu_bh_schedule(fb->publish);
+    uml_fb_schedule(fb);
+    return G_SOURCE_CONTINUE;
 }
 
-static void uml_fb_accept(void *opaque)
+static gboolean uml_fb_accept(gint fd, GIOCondition condition, gpointer opaque)
 {
     UmlFramebuffer *fb = opaque;
-    int client = accept4(fb->listener, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+    int client = accept4(fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
     if (client < 0) {
-        return;
+        return G_SOURCE_CONTINUE;
     }
     uml_fb_disconnect(fb);
     fb->client = client;
@@ -125,77 +238,63 @@ static void uml_fb_accept(void *opaque)
     if (!fb->memory) {
         error_report_err(err);
         uml_fb_disconnect(fb);
-        return;
+        return G_SOURCE_CONTINUE;
     }
 
-    char version[] = "UFB1";
-    struct iovec data = { version, sizeof(version) - 1 };
-    union {
-        struct cmsghdr header;
-        char space[CMSG_SPACE(sizeof(fb->memory_fd))];
-    } control = { 0 };
-    struct msghdr msg = {
-        .msg_iov = &data, .msg_iovlen = 1,
-        .msg_control = control.space, .msg_controllen = sizeof(control.space),
-    };
-    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
-    cmsg->cmsg_level = SOL_SOCKET;
-    cmsg->cmsg_type = SCM_RIGHTS;
-    cmsg->cmsg_len = CMSG_LEN(sizeof(fb->memory_fd));
-    memcpy(CMSG_DATA(cmsg), &fb->memory_fd, sizeof(fb->memory_fd));
-    if (sendmsg(client, &msg, MSG_NOSIGNAL) != (ssize_t)data.iov_len) {
+    fb->hardware = fb->hardware_available;
+    const char *version = fb->hardware ? "UFB2" : "UFB1";
+    if (uml_display_send(client, version, 4, fb->memory_fd) != 4) {
         uml_fb_disconnect(fb);
-        return;
+        return G_SOURCE_CONTINUE;
     }
 
-    qemu_set_fd_handler(client, uml_fb_ack, NULL, fb);
+    fb->watch = g_unix_fd_add(client, G_IO_IN | G_IO_HUP | G_IO_ERR, uml_fb_ack, fb);
     fb->cursor_dirty = true;
     fb->dirty = (pixman_box32_t) { 0, 0, fb->width, fb->height };
-    qemu_bh_schedule(fb->publish);
+    uml_fb_schedule(fb);
+    return G_SOURCE_CONTINUE;
 }
 
 static void uml_fb_resize(UmlFramebuffer *fb, int width, int height)
 {
-    if ((uint64_t)width * height > UML_FB_MAX_PIXELS) {
-        uml_fb_disconnect(fb);
-        width = height = 0;
+    if (fb->hardware_timeout) {
+        g_source_remove(fb->hardware_timeout);
+        fb->hardware_timeout = 0;
     }
+    if (fb->hardware) uml_virgl_drop_buffers(fb->gpu);
+    if (fb->surface) pixman_image_unref(fb->surface);
+    fb->surface = width && height && (uint64_t)width * height <= UML_FB_MAX_PIXELS ?
+        pixman_image_create_bits(PIXMAN_x8r8g8b8, width, height, NULL, 0) : NULL;
     fb->width = width;
     fb->height = height;
     fb->has_frame = false;
+    fb->readback_needed = false;
     fb->dirty = (pixman_box32_t) { 0 };
 }
 
 static void uml_fb_damage(UmlFramebuffer *fb, int x, int y, int w, int h)
 {
-    if (fb->listener < 0 || !fb->width || !fb->height) {
+    if (!fb->surface) {
         return;
     }
     if (!fb->has_frame) {
         fb->has_frame = true;
         fb->dirty = (pixman_box32_t) { 0, 0, fb->width, fb->height };
-    } else if (fb->dirty.x1 == fb->dirty.x2) {
-        fb->dirty = (pixman_box32_t) { x, y, x + w, y + h };
     } else {
-        fb->dirty.x1 = MIN(fb->dirty.x1, x);
-        fb->dirty.y1 = MIN(fb->dirty.y1, y);
-        fb->dirty.x2 = MAX(fb->dirty.x2, x + w);
-        fb->dirty.y2 = MAX(fb->dirty.y2, y + h);
+        fb->dirty = uml_fb_union(fb->dirty, (pixman_box32_t) { x, y, x + w, y + h });
     }
-    if (fb->client >= 0) {
-        qemu_bh_schedule(fb->publish);
-    }
+    uml_fb_schedule(fb);
 }
 
-static void uml_fb_set_cursor(UmlFramebuffer *fb, QEMUCursor *cursor)
+static void uml_fb_set_cursor(UmlFramebuffer *fb, const VhostUserGpuCursorUpdate *cursor)
 {
-    if (fb->listener < 0) {
-        return;
+    fb->hot_x = -1;
+    fb->hot_y = 0;
+    if (cursor) {
+        fb->hot_x = MIN(cursor->hot_x, UML_FB_CURSOR_EDGE - 1);
+        fb->hot_y = MIN(cursor->hot_y, UML_FB_CURSOR_EDGE - 1);
+        memcpy(fb->cursor, cursor->data, sizeof(fb->cursor));
     }
-    cursor_unref(fb->cursor);
-    fb->cursor = cursor ? cursor_ref(cursor) : NULL;
     fb->cursor_dirty = true;
-    if (fb->client >= 0) {
-        qemu_bh_schedule(fb->publish);
-    }
+    uml_fb_schedule(fb);
 }

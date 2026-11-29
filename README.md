@@ -2,7 +2,7 @@
 
 UbuntuVM is a standalone Android app that runs an Ubuntu desktop locally on the Galaxy Z Fold8, with Samsung DeX support as a project goal. It uses QEMU with TCG to run Ubuntu and Xfce.
 
-An Android foreground service manages the virtual machine. On a disk built with virtio-gpu support, Xorg drives the virtual display. UML can render through VirGL and sends changed pixels through a shared framebuffer. QEMU uses RFB over a private Unix socket. A separate connection forwards keyboard and pointer events to X11 through TigerVNC. Older disks use TigerVNC for both frames and input. Ubuntu accesses the internet through QEMU user-mode networking and receives the current time and available IPv4 DNS servers from Android at boot.
+An Android foreground service manages the virtual machine. On a disk built with virtio-gpu support, Xorg drives the virtual display. UML can render through VirGL and sends changed pixels through a shared framebuffer. QEMU uses RFB over a private Unix socket. A separate connection forwards keyboard and pointer events to X11 through TigerVNC. Older disks use TigerVNC for both frames and input. Ubuntu accesses the internet through libslirp and receives the current time and available IPv4 DNS servers from Android at boot.
 
 ## Build
 
@@ -108,7 +108,7 @@ The build checks out the pinned ARM64 UML source and applies the guest RAM patch
 
 ## Build with QEMU and experimental UML
 
-Build the regular Ubuntu disk and Android QEMU runtime first. The UML supervisor starts the ARM64 kernel as a process and uses a separate QEMU process for networking and display. UML sends virtio-gpu commands over a private vhost-user socket. The backend uses virglrenderer 1.3.0 with Android EGL and OpenGL ES when it can initialize a GLES 3 context. It advertises the 2D feature set if EGL initialization fails. With VirGL enabled, the backend reads the changed scanout region from the GPU into the shared framebuffer. Android copies that region into its native window buffer. The backend waits for an acknowledgment before updating shared memory. The RFB display connection is available as a fallback.
+Build the regular Ubuntu disk and Android QEMU runtime first. The Android runtime build also produces the standalone UML network and graphics services. The UML supervisor starts the ARM64 kernel, attaches the guest Ethernet socket directly to libslirp, and sends virtio-gpu commands to the graphics service over a private vhost-user socket. The graphics service uses virglrenderer 1.3.0 with Android EGL and OpenGL ES when it can initialize a GLES 3 context. It advertises the 2D feature set if EGL initialization fails. On supported devices, VirGL blits changed regions into a pool of Android hardware buffers for SurfaceFlinger to display. The service uses a shared-memory framebuffer for 2D and when hardware buffer output is unavailable. Check Android logs for `UML VirGL scanout: using AHardwareBuffer` to see when the graphics service selects this path. TigerVNC forwards keyboard and mouse events to X11.
 
 On the Linux build host, build the UML desktop kernel. It enables SMP with a maximum of eight virtual CPUs. The pinned ARM64 port uses one fewer CPU than the host reports by default, with a minimum of one. If UML falls back to ptrace, it runs with one CPU. The management console requests an orderly shutdown through the guest's `/sbin/poweroff`.
 

@@ -34,7 +34,7 @@ final class RfbSession implements AutoCloseable {
     private final Runnable disconnected;
     private final Consumer<Cursor> cursorChanged;
     private final SharedFramebufferView sharedDisplay;
-    private final Consumer<Boolean> sharedMode;
+    private final Consumer<SharedFramebufferView.Mode> sharedMode;
     private volatile LocalSocket socket;
     private volatile LocalSocket scanoutSocket;
     private volatile DataOutputStream output;
@@ -44,7 +44,7 @@ final class RfbSession implements AutoCloseable {
     private Runnable firstFrame;
 
     RfbSession(Runnable invalidate, Runnable disconnected, Consumer<Cursor> cursorChanged,
-               SharedFramebufferView sharedDisplay, Consumer<Boolean> sharedMode) {
+               SharedFramebufferView sharedDisplay, Consumer<SharedFramebufferView.Mode> sharedMode) {
         this.invalidate = invalidate;
         this.disconnected = disconnected;
         this.cursorChanged = cursorChanged;
@@ -80,7 +80,12 @@ final class RfbSession implements AutoCloseable {
             DataOutputStream stream = new DataOutputStream(connection.getOutputStream());
             DesktopInfo desktop = handshake(input, stream);
             if (desktop.inputOnly()) {
-                if (sharedDisplay != null) readShared(connector, stream);
+                LocalSocket shared = sharedDisplay == null ? null :
+                        connector.open(VmEngine.DesktopChannel.FRAMEBUFFER);
+                if (shared != null) {
+                    readShared(shared, stream);
+                    return;
+                }
                 if (closed) return;
                 try (LocalSocket scanout = connector.open(VmEngine.DesktopChannel.SCANOUT)) {
                     scanoutSocket = scanout;
@@ -106,34 +111,46 @@ final class RfbSession implements AutoCloseable {
         }
     }
 
-    private void readShared(Connector connector, DataOutputStream inputEvents) {
-        boolean active = false;
-        try (LocalSocket connection = connector.open(VmEngine.DesktopChannel.FRAMEBUFFER)) {
-            if (connection == null) return;
+    private void readShared(LocalSocket connection, DataOutputStream inputEvents) throws IOException {
+        try (connection) {
             scanoutSocket = connection;
             if (closed) return;
             connection.setSoTimeout(5000);
             try (SharedFramebuffer framebuffer = new SharedFramebuffer(connection)) {
-                sharedMode.accept(true);
-                active = true;
+                SharedFramebufferView.Mode mode = null;
                 boolean started = false;
                 output = inputEvents;
                 while (!closed) {
                     SharedFramebuffer.Frame frame = framebuffer.receive();
                     boolean resized = false;
-                    if (frame.hasDamage()) {
-                        Surface surface = sharedDisplay.awaitSurface();
-                        if (closed) return;
-                        framebuffer.present(surface, frame);
-                        synchronized (pixelsLock) {
-                            resized = width != frame.width() || height != frame.height();
-                            width = frame.width();
-                            height = frame.height();
+                    boolean fallback = !frame.usable();
+                    if (frame.hasDamage() && !fallback) {
+                        if (mode == null || mode.hardware() != frame.hardware()
+                                || mode.width() != frame.width() || mode.height() != frame.height()) {
+                            if (mode != null && mode.hardware() && !frame.hardware()) framebuffer.useSoftware();
+                            mode = new SharedFramebufferView.Mode(frame.hardware(), frame.width(), frame.height());
+                            sharedMode.accept(mode);
+                        }
+                        try {
+                            Surface surface = sharedDisplay.awaitSurface(mode);
+                            if (closed) return;
+                            fallback = !framebuffer.present(surface, frame);
+                        } catch (IOException error) {
+                            if (!frame.hardware()) throw error;
+                            if (closed) return;
+                            fallback = true;
+                        }
+                        if (!fallback) {
+                            synchronized (pixelsLock) {
+                                resized = width != frame.width() || height != frame.height();
+                                width = frame.width();
+                                height = frame.height();
+                            }
                         }
                     }
                     if (frame.cursorChanged()) cursorChanged.accept(framebuffer.cursor(frame));
-                    framebuffer.acknowledge();
-                    if (frame.hasDamage() && !started) {
+                    framebuffer.acknowledge(fallback);
+                    if (frame.hasDamage() && !fallback && !started) {
                         connection.setSoTimeout(0);
                         frameReady();
                         started = true;
@@ -141,13 +158,11 @@ final class RfbSession implements AutoCloseable {
                     if (resized) invalidate.run();
                 }
             }
-        } catch (IOException | LinkageError error) {
-            if (!closed) Log.w("UbuntuVM", "Shared framebuffer unavailable, using RFB.", error);
+        } catch (LinkageError error) {
+            throw new IOException("Cannot initialize the shared framebuffer.", error);
         } finally {
-            if (active) {
-                sharedMode.accept(false);
-                cursorChanged.accept(null);
-            }
+            sharedMode.accept(null);
+            cursorChanged.accept(null);
         }
     }
 
