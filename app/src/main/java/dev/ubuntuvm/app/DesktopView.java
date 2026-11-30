@@ -56,8 +56,8 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
         setFocusableInTouchMode(true);
         setContentDescription(context.getText(R.string.vm_desktop));
         setBackgroundColor(0xff100f11);
-        sharedDisplay = BuildConfig.HAS_UML ? new SharedFramebufferView(context) : null;
-        if (sharedDisplay != null) addView(sharedDisplay, new LayoutParams(-1, -1));
+        sharedDisplay = new SharedFramebufferView(context);
+        addView(sharedDisplay, new LayoutParams(-1, -1));
     }
 
     @Override
@@ -117,7 +117,7 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
         mouseDeviceId = NO_MOUSE;
         if (session != null) session.close();
         session = null;
-        if (sharedDisplay != null) sharedDisplay.show(null);
+        sharedDisplay.show(null);
         cursor = null;
         pointerX = pointerY = 0.5f;
         image.setEmpty();
@@ -126,11 +126,15 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
         invalidate();
     }
 
+    RfbClipboard clipboard() {
+        return session == null ? null : session.clipboard();
+    }
+
     @Override
     protected void dispatchDraw(Canvas canvas) {
         boolean firstDraw = image.isEmpty();
         if (session != null) session.draw(canvas, image, paint, getWidth(), getHeight());
-        if (sharedDisplay != null) sharedDisplay.fit(image);
+        sharedDisplay.fit(image);
         super.dispatchDraw(canvas);
         if (firstDraw && !image.isEmpty()) setPointerIcon(getPointerIcon());
         if (mouseDeviceId == NO_MOUSE && !image.isEmpty()) drawTouchCursor(canvas);
@@ -261,8 +265,9 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
     @Override
     public InputConnection onCreateInputConnection(EditorInfo info) {
         if (session == null) return null;
-        info.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
-                | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+        // Some keyboards still compose words with NO_SUGGESTIONS alone.
+        info.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
         info.imeOptions = EditorInfo.IME_ACTION_NONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI
                 | EditorInfo.IME_FLAG_NO_FULLSCREEN | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
         info.initialSelStart = 0;
@@ -274,12 +279,13 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
     public boolean onKeyDown(int code, KeyEvent event) {
         if (session == null) return super.onKeyDown(code, event);
         int keysym = heldKeys.get(code, 0);
+        boolean repeat = keysym != 0;
         if (keysym == 0) {
             keysym = keysym(code, event);
             if (keysym == 0) return super.onKeyDown(code, event);
             heldKeys.put(code, keysym);
         }
-        session.key(keysym, true);
+        session.key(code, keysym, true, repeat);
         return true;
     }
 
@@ -288,7 +294,7 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
         int keysym = heldKeys.get(code, 0);
         if (session == null || keysym == 0) return super.onKeyUp(code, event);
         heldKeys.delete(code);
-        session.key(keysym, false);
+        session.key(code, keysym, false, false);
         return true;
     }
 
@@ -308,7 +314,7 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
         touchpad.cancel();
         if (session != null) {
             for (int index = 0; index < heldKeys.size(); index++) {
-                session.key(heldKeys.valueAt(index), false);
+                session.key(heldKeys.keyAt(index), heldKeys.valueAt(index), false, false);
             }
         }
         heldKeys.clear();

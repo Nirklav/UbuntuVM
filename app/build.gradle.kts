@@ -2,33 +2,35 @@ plugins {
     id("com.android.application") version "9.1.0"
 }
 
-val includeUml = providers.gradleProperty("withUml").orNull == "true"
-val includeVm = includeUml || providers.gradleProperty("withVm").orNull == "true"
+val includeVm = providers.gradleProperty("withVm").orNull == "true" ||
+    providers.gradleProperty("withUml").orNull == "true"
 val ubuntuRuntime = rootProject.layout.buildDirectory.dir("ubuntu-runtime")
-val qemuRuntime = rootProject.layout.buildDirectory.dir("qemu-android")
-val guestFiles = listOf("kernel", "initrd", "system.img.gz")
-val nativeFiles = listOf("libqemu-system-aarch64.so", "libubuntuvm-launcher.so")
+val androidBackends = rootProject.layout.buildDirectory.dir("qemu-android")
+val umlRuntime = rootProject.layout.buildDirectory.dir("uml-desktop")
+val nativeRuntime = listOf(
+    androidBackends to listOf("libubuntuvm-launcher.so"),
+    androidBackends.map { it.dir("uml") } to listOf("libuml-network.so", "libuml-graphics.so"),
+    umlRuntime to listOf("libuml-kernel.so", "libuml-stub.so", "libuml-supervisor.so", "libuml-framebuffer.so"),
+)
 val stagedAssets = layout.buildDirectory.dir("generated/ubuntuAssets")
+val stagedNative = layout.buildDirectory.dir("generated/umlJniLibs")
+val diskFileName = "system.img.gz"
 val diskAssetName = "system.imgz"
 val stageUbuntuAssets = tasks.register<Sync>("stageUbuntuAssets") {
-    inputs.property("diskAssetName", diskAssetName)
     from(ubuntuRuntime) {
-        include(guestFiles)
+        include(diskFileName)
         into("runtime")
         // Android's asset merger expands .gz files during packaging.
-        rename("^system\\.img\\.gz$", diskAssetName)
-    }
-    from(qemuRuntime) {
-        include("keymaps/en-us")
-        into("runtime")
+        rename { diskAssetName }
     }
     into(stagedAssets)
 }
-
-val umlRuntime = rootProject.layout.buildDirectory.dir("uml-desktop")
-val umlBackends = qemuRuntime.map { it.dir("uml") }
-val umlNativeFiles = listOf("libuml-kernel.so", "libuml-stub.so", "libuml-supervisor.so", "libuml-framebuffer.so")
-val umlBackendFiles = listOf("libuml-network.so", "libuml-graphics.so")
+val stageUmlNative = tasks.register<Sync>("stageUmlNative") {
+    for ((directory, libraries) in nativeRuntime) {
+        from(directory) { include(libraries.map { "arm64-v8a/$it" }) }
+    }
+    into(stagedNative)
+}
 
 android {
     namespace = "dev.ubuntuvm.app"
@@ -45,9 +47,7 @@ android {
         targetSdk = 36
         versionCode = 1
         versionName = "0.1.0"
-        buildConfigField("boolean", "HAS_UML", includeUml.toString())
     }
-    buildFeatures.buildConfig = true
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -61,51 +61,30 @@ android {
         defaultConfig.ndk.abiFilters += "arm64-v8a"
         sourceSets.named("main") {
             assets.directories.add(stagedAssets.get().asFile.path)
-            jniLibs.directories.add(qemuRuntime.get().asFile.path)
+            jniLibs.directories.add(stagedNative.get().asFile.path)
         }
-        packaging.jniLibs.keepDebugSymbols += nativeFiles.map { "**/$it" }
-    }
-    if (includeUml) {
-        sourceSets.named("main") {
-            jniLibs.directories.add(umlRuntime.get().asFile.path)
-            jniLibs.directories.add(umlBackends.get().asFile.path)
+        packaging.jniLibs.keepDebugSymbols += nativeRuntime.flatMap { (_, libraries) ->
+            libraries.map { "**/$it" }
         }
-        packaging.jniLibs.keepDebugSymbols += (umlNativeFiles + umlBackendFiles).map { "**/$it" }
     }
 }
 
 if (includeVm) {
     val checkVmFiles = tasks.register("checkVmFiles") {
         doLast {
-            val guest = ubuntuRuntime.get()
-            val native = qemuRuntime.get().dir("arm64-v8a")
-            val requiredFiles = guestFiles.map { guest.file(it).asFile } +
-                nativeFiles.map { native.file(it).asFile } +
-                qemuRuntime.get().file("keymaps/en-us").asFile
+            val requiredFiles = listOf(ubuntuRuntime.get().file(diskFileName).asFile) +
+                nativeRuntime.flatMap { (directory, libraries) ->
+                    val abi = directory.get().dir("arm64-v8a")
+                    libraries.map { abi.file(it).asFile }
+                }
             val missing = requiredFiles.filter { !it.isFile || it.length() == 0L }
             check(missing.isEmpty()) {
-                "Build the Ubuntu and Android QEMU runtimes before packaging -PwithVm=true.\n" +
+                "Build the Ubuntu guest image, UML desktop runtime, and Android UML services before packaging.\n" +
                     missing.joinToString("\n")
             }
         }
     }
     stageUbuntuAssets.configure { dependsOn(checkVmFiles) }
-    tasks.named("preBuild") { dependsOn(stageUbuntuAssets) }
-}
-
-if (includeUml) {
-    val checkUmlFiles = tasks.register("checkUmlDesktopFiles") {
-        doLast {
-            val runtime = umlRuntime.get().dir("arm64-v8a")
-            val backends = umlBackends.get().dir("arm64-v8a")
-            val required = umlNativeFiles.map { runtime.file(it).asFile } +
-                umlBackendFiles.map { backends.file(it).asFile }
-            val missing = required.filter { !it.isFile || it.length() == 0L }
-            check(missing.isEmpty()) {
-                "Build the UML desktop runtime and Android backends before assembling.\n" +
-                        missing.joinToString("\n")
-            }
-        }
-    }
-    tasks.named("preBuild") { dependsOn(checkUmlFiles) }
+    stageUmlNative.configure { dependsOn(checkVmFiles) }
+    tasks.named("preBuild") { dependsOn(stageUbuntuAssets, stageUmlNative) }
 }

@@ -40,8 +40,7 @@ final class DesktopInputConnection extends BaseInputConnection {
         if (!beginBatchEdit()) return false;
         try {
             super.commitText(text, newCursorPosition);
-            sendPendingText();
-            return true;
+            return sendPendingText();
         } finally {
             endBatchEdit();
         }
@@ -52,28 +51,26 @@ final class DesktopInputConnection extends BaseInputConnection {
         if (!beginBatchEdit()) return false;
         try {
             super.finishComposingText();
-            sendPendingText();
-            return true;
+            return sendPendingText();
         } finally {
             endBatchEdit();
         }
     }
 
-    private void sendPendingText() {
+    private boolean sendPendingText() {
         Editable text = getEditable();
-        if (text.length() == 0) return;
-        session.typeText(text.toString());
+        if (text.length() == 0) return true;
+        boolean accepted = session.typeText(text);
         text.clear();
         Selection.setSelection(text, 0);
+        return accepted;
     }
 
     @Override
     public boolean deleteSurroundingText(int beforeLength, int afterLength) {
         if (closed || beforeLength < 0 || afterLength < 0) return false;
         if (beforeLength == 0 && afterLength == 0) return true;
-        finishComposingText();
-        session.deleteText(beforeLength, afterLength);
-        return true;
+        return finishComposingText() && session.deleteText(beforeLength, afterLength);
     }
 
     @Override
@@ -83,9 +80,7 @@ final class DesktopInputConnection extends BaseInputConnection {
 
     @Override
     public boolean performEditorAction(int actionCode) {
-        if (!finishComposingText()) return false;
-        session.typeText("\n");
-        return true;
+        return finishComposingText() && session.typeText("\n");
     }
 
     @Override

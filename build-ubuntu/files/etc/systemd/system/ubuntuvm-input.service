@@ -8,6 +8,6 @@ PartOf=ubuntuvm-desktop.service
 [Service]
 User=ubuntu
 Environment=DISPLAY=:0 XAUTHORITY=/run/ubuntuvm-display/Xauthority
-ExecStart=/usr/bin/X0tigervnc -interface 10.0.2.15 -rfbport 5900 -SecurityTypes None -AlwaysShared -AcceptSetDesktopSize=0 -Desktop=UbuntuVM-virtio-gpu-input
+ExecStart=/usr/bin/x0tigervncserver -interface 10.0.2.15 -rfbport 5900 -SecurityTypes None -AlwaysShared -AcceptSetDesktopSize=0 -Desktop=UbuntuVM-virtio-gpu-input -SendPrimary=0 -SetPrimary=0
 ExecStartPost=/usr/local/libexec/ubuntuvm/wait-input.sh
 TimeoutStartSec=15

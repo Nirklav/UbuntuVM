@@ -12,6 +12,7 @@ final class RfbMessages {
     static final int RAW = 0;
     static final int CURSOR = -239;
     static final int DESKTOP_SIZE = -223;
+    private static final int EXTENDED_CLIPBOARD = 0xc0a1e5ce;
     static final int BACKSPACE = 0xff08;
     static final int TAB = 0xff09;
     static final int RETURN = 0xff0d;
@@ -24,12 +25,19 @@ final class RfbMessages {
                 0, 0, 0, 0, 32, 24, 0, 1, 0, (byte) 255, 0, (byte) 255, 0, (byte) 255,
                 16, 8, 0, 0, 0, 0
         });
+        configureEncodings(output, false);
+    }
+
+    static void configureEncodings(DataOutputStream output, boolean inputOnly) throws IOException {
         output.writeByte(2);
         output.writeByte(0);
-        output.writeShort(3);
-        output.writeInt(RAW);
-        output.writeInt(CURSOR);
-        output.writeInt(DESKTOP_SIZE);
+        output.writeShort(inputOnly ? 1 : 4);
+        if (!inputOnly) {
+            output.writeInt(RAW);
+            output.writeInt(CURSOR);
+            output.writeInt(DESKTOP_SIZE);
+        }
+        output.writeInt(EXTENDED_CLIPBOARD);
     }
 
     static void requestUpdate(DataOutputStream output, int width, int height, boolean incremental)
@@ -52,8 +60,10 @@ final class RfbMessages {
         return codePoint <= 255 ? codePoint : 0x01000000 | codePoint;
     }
 
-    static void typeText(DataOutputStream output, String text) throws IOException {
-        for (int index = 0; index < text.length();) {
+    static int typeText(DataOutputStream output, String text, int index, int chunkSize)
+            throws IOException {
+        int end = Math.min(text.length(), index + chunkSize);
+        while (index < end) {
             int codePoint = text.codePointAt(index);
             index += Character.charCount(codePoint);
             if (codePoint == '\r' && index < text.length() && text.charAt(index) == '\n') continue;
@@ -64,6 +74,7 @@ final class RfbMessages {
             };
             if (keysym != 0) stroke(output, keysym);
         }
+        return index;
     }
 
     static void stroke(DataOutputStream output, int keysym) throws IOException {

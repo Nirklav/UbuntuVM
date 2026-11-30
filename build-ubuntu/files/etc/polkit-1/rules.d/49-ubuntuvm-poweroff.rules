@@ -1,0 +1,6 @@
+// The UbuntuVM desktop starts as a system service without a physical seat.
+polkit.addRule(function(action, subject) {
+    if (subject.user === "ubuntu" && action.id === "org.freedesktop.login1.power-off") {
+        return polkit.Result.YES;
+    }
+});

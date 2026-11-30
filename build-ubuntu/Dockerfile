@@ -8,11 +8,18 @@ RUN sh /build/build-mediacodec-ffmpeg.sh /opt/ubuntuvm-ffmpeg \
 
 FROM ubuntu:24.04 AS guest
 
+COPY install-tigervnc.sh /build/install-tigervnc.sh
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        ca-certificates dbus-x11 iproute2 sudo systemd systemd-sysv udev \
-        fonts-dejavu-core tigervnc-scraping-server tigervnc-standalone-server util-linux \
-        x11-utils xauth xfce4 xfce4-terminal xserver-xorg-core libgl1-mesa-dri libegl-mesa0 \
+        ca-certificates dbus-x11 dbus-user-session iproute2 libpam-systemd sudo systemd systemd-sysv udev \
+        fonts-dejavu-core fonts-ubuntu util-linux \
+        x11-utils xauth xserver-xorg-core libgl1-mesa-dri libegl-mesa0 \
+        ubuntu-session ubuntu-settings ubuntu-wallpapers yaru-theme-gtk yaru-theme-icon \
+        gnome-shell-extension-appindicator gnome-shell-extension-desktop-icons-ng \
+        gnome-shell-extension-ubuntu-dock gnome-shell-extension-ubuntu-tiling-assistant \
+        at-spi2-core evolution-data-server gnome-control-center gnome-terminal ibus nautilus xdg-user-dirs \
+    && sh /build/install-tigervnc.sh \
+    && rm /build/install-tigervnc.sh \
     && rm -rf /var/lib/apt/lists/*
 
 RUN apt-get update \

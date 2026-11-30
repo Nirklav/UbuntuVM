@@ -5,7 +5,6 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
-import android.content.Context;
 import android.content.Intent;
 import android.net.LocalSocket;
 import android.os.Binder;
@@ -18,6 +17,10 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -25,12 +28,15 @@ import java.util.function.Consumer;
 
 public final class VmService extends Service {
     private static final String CHANNEL = "vm";
-    private static final String EXTRA_BACKEND = "dev.ubuntuvm.app.backend";
     private static final int NOTIFICATION = 1;
     private static final long BOOT_TIMEOUT_MS = 180_000;
+    // Allow the supervisor's 15-second guest shutdown deadline and process-group cleanup.
+    private static final long SHUTDOWN_WAIT_SECONDS = 20;
+    private static final int UML_SHUTDOWN_TIMEOUT_EXIT = 124; // build-uml/supervisor.c
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Connection binder = new Connection();
-    private Consumer<State> observer;
+    // The local binder and state publication use the main thread.
+    private final Map<Consumer<State>, State> observers = new LinkedHashMap<>();
     private State state = new State(Phase.IDLE, "");
     private volatile Run active;
 
@@ -39,28 +45,28 @@ public final class VmService extends Service {
     public record State(Phase phase, String detail) {}
 
     private static final class Run {
-        final VmBackend backend;
-        final VmEngine engine;
+        final UmlEngine engine;
+        final GuestRuntime.StartupCancellation startup = new GuestRuntime.StartupCancellation();
         final CompletableFuture<Process> process = new CompletableFuture<>();
-        final CompletableFuture<Void> stopFinished = new CompletableFuture<>();
+        final CompletableFuture<String> stopFinished = new CompletableFuture<>();
         volatile boolean stopping;
         volatile String console = "";
         String stopReason = "";
 
-        Run(VmBackend backend, VmEngine engine) {
-            this.backend = backend;
+        Run(UmlEngine engine) {
             this.engine = engine;
         }
     }
 
-    static Intent startIntent(Context context, VmBackend backend) {
-        return new Intent(context, VmService.class).putExtra(EXTRA_BACKEND, backend.name());
-    }
-
     public final class Connection extends Binder {
-        void observe(Consumer<State> listener) {
-            observer = listener;
-            if (listener != null) listener.accept(state);
+        void addObserver(Consumer<State> listener) {
+            if (observers.putIfAbsent(Objects.requireNonNull(listener), state) == null) {
+                listener.accept(state);
+            }
+        }
+
+        void removeObserver(Consumer<State> listener) {
+            observers.remove(listener);
         }
 
         RfbSession.Connector desktopConnector() {
@@ -71,7 +77,7 @@ public final class VmService extends Service {
                 }
                 LocalSocket socket = run.engine.connectDesktop(channel);
                 if (active == run && !run.stopping) return socket;
-                if (socket != null) socket.close();
+                socket.close();
                 throw new IOException("Ubuntu stopped while connecting to the desktop.");
             };
         }
@@ -97,8 +103,7 @@ public final class VmService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (active == null) {
-            VmBackend backend = VmBackend.fromName(intent == null ? null : intent.getStringExtra(EXTRA_BACKEND));
-            Run run = new Run(backend, backend.create(getApplicationContext()));
+            Run run = new Run(new UmlEngine(getApplicationContext()));
             active = run;
             publish(Phase.STARTING, getString(R.string.vm_preparing_disk));
             startForeground(NOTIFICATION, notification(R.string.vm_notification_starting));
@@ -109,7 +114,12 @@ public final class VmService extends Service {
 
     @Override
     public void onDestroy() {
-        if (active != null) active.process.thenAccept(Process::destroy);
+        observers.clear();
+        Run run = active;
+        if (run != null) {
+            run.startup.cancel();
+            if (!run.stopping) run.process.thenAccept(Process::destroy);
+        }
         super.onDestroy();
     }
 
@@ -118,7 +128,7 @@ public final class VmService extends Service {
         boolean ready = false;
         Process process = null;
         try {
-            process = run.engine.start();
+            process = run.engine.start(run.startup);
             run.process.complete(process);
             main.post(() -> {
                 if (active == run && !run.stopping) {
@@ -151,17 +161,19 @@ public final class VmService extends Service {
             }
             int exit = process.waitFor();
             if (exit != 0 || !ready) {
-                failure = getString(R.string.vm_engine_exited, run.backend.name(), Integer.toString(exit));
+                failure = getString(R.string.vm_engine_exited, exit);
                 Log.w("UbuntuVM", failure + " Last console line: " + run.console);
             }
+        } catch (GuestRuntime.StartupCancelledException cancelled) {
+            run.process.completeExceptionally(cancelled);
         } catch (IOException | InterruptedException error) {
             run.process.completeExceptionally(error);
-            failure = getString(error instanceof VmEngine.StartupException startup
+            failure = getString(error instanceof GuestRuntime.StartupException startup
                     ? startup.messageId : R.string.vm_start_failed);
             Log.w("UbuntuVM", failure, error);
         } finally {
             if (process != null && process.isAlive()) {
-                process.destroyForcibly();
+                if (!run.stopping) process.destroy();
                 try {
                     process.waitFor();
                 } catch (InterruptedException interrupted) {
@@ -173,7 +185,12 @@ public final class VmService extends Service {
             main.post(() -> {
                 if (active != run) return;
                 if (run.stopping) {
-                    run.stopFinished.thenRun(() -> main.post(() -> complete(run, run.stopReason)));
+                    run.stopFinished.thenAccept(shutdownDetail -> main.post(() -> {
+                        String reason = run.stopReason;
+                        if (reason.isEmpty()) reason = shutdownDetail;
+                        if (reason.isEmpty() && run.process.isCompletedExceptionally()) reason = detail;
+                        complete(run, reason);
+                    }));
                 } else {
                     complete(run, detail);
                 }
@@ -192,35 +209,62 @@ public final class VmService extends Service {
     private void requestStop(Run run, String reason) {
         if (run.stopping) return;
         run.stopping = true;
+        run.startup.cancel();
         run.stopReason = reason;
         publish(Phase.STOPPING, "");
         new Thread(() -> stop(run), "Ubuntu shutdown").start();
     }
 
     private void stop(Run run) {
+        String detail = "";
         try {
             Process process = run.process.get();
-            if (!process.isAlive()) return;
-            try {
-                run.engine.requestShutdown();
-                if (process.waitFor(20, TimeUnit.SECONDS)) return;
-            } catch (IOException ignored) {
-                // The monitor may not be available during early boot.
+            if (process.isAlive()) {
+                try {
+                    run.engine.requestShutdown();
+                } catch (IOException error) {
+                    Log.w("UbuntuVM", "Could not send the UML supervisor shutdown command", error);
+                    process.destroy();
+                }
+                if (!process.waitFor(SHUTDOWN_WAIT_SECONDS, TimeUnit.SECONDS)) {
+                    // SIGTERM can start a fresh supervisor shutdown deadline.
+                    process.destroy();
+                    if (!process.waitFor(SHUTDOWN_WAIT_SECONDS, TimeUnit.SECONDS)) {
+                        detail = getString(R.string.vm_shutdown_failed);
+                        process.destroyForcibly();
+                        return;
+                    }
+                }
             }
-            process.destroy();
-            if (!process.waitFor(3, TimeUnit.SECONDS)) process.destroyForcibly();
+            int exit = process.exitValue();
+            if (exit == UML_SHUTDOWN_TIMEOUT_EXIT) {
+                detail = getString(R.string.vm_shutdown_forced);
+            } else if (exit != 0) {
+                detail = getString(R.string.vm_shutdown_exited, exit);
+            }
         } catch (ExecutionException ignored) {
-            // Startup failed before creating a process.
+            // The boot worker reports any startup error before creating a process.
         } catch (InterruptedException interrupted) {
+            detail = getString(R.string.vm_shutdown_failed);
             Thread.currentThread().interrupt();
         } finally {
-            run.stopFinished.complete(null);
+            if (!detail.isEmpty()) Log.w("UbuntuVM", detail);
+            run.stopFinished.complete(detail);
         }
     }
 
     private void publish(Phase phase, String detail) {
-        state = new State(phase, detail);
-        if (observer != null) observer.accept(state);
+        State published = new State(phase, detail);
+        state = published;
+        for (Consumer<State> listener : new ArrayList<>(observers.keySet())) {
+            if (state != published) return;
+            // A listener may have left or already received this state on joining again.
+            State delivered = observers.get(listener);
+            if (delivered != null && delivered != published) {
+                observers.put(listener, published);
+                listener.accept(published);
+            }
+        }
     }
 
     private Notification notification(int text) {

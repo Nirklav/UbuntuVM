@@ -111,7 +111,7 @@ else
         printf 'init\0' | cpio --null -o -H newc --quiet
     ) > "$runtime/probe.cpio"
     "$compiler" -O2 -Wall -Wextra -fPIE -pie \
-        "$project/build-qemu/launcher.c" -o "$runtime/arm64-v8a/libuml-launcher.so"
+        "$project/build-uml/android-services/launcher.c" -o "$runtime/arm64-v8a/libuml-launcher.so"
 fi
 cp "$object/.config" "$runtime/kernel.config"
 printf '%s\n' "$revision" > "$runtime/kernel-revision.txt"

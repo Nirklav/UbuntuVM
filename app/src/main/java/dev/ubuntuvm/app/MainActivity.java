@@ -2,15 +2,17 @@ package dev.ubuntuvm.app;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.content.ServiceConnection;
-import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.Insets;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.IBinder;
 import android.view.Gravity;
@@ -26,41 +28,52 @@ import android.widget.FrameLayout;
 import android.widget.ImageButton;
 import android.widget.LinearLayout;
 import android.widget.PopupMenu;
-import android.widget.RadioButton;
-import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
+
+import java.util.function.Consumer;
 
 public final class MainActivity extends Activity {
     private static final String IMMERSIVE = "immersive";
-    private static final String BACKEND = "backend";
+    private static final long CLIPBOARD_TIMEOUT_MS = 5000;
     private VmService.Connection vm;
     private VmService.Phase phase;
     private DesktopView desktop;
     private ScrollView statePanel;
     private TextView status;
-    private RadioGroup backendChoices;
     private Button stateAction;
     private ImageButton controls;
     private PopupMenu menu;
     private AlertDialog shutdownDialog;
+    private Runnable clipboardTimeout;
+    private boolean sendClipboardOnFocus;
     private boolean bound;
     private boolean immersive = true;
-    private VmBackend backend = VmBackend.QEMU;
 
+    private final Consumer<VmService.State> stateObserver = this::showState;
     private final ServiceConnection connection = new ServiceConnection() {
         @Override
         public void onServiceConnected(ComponentName name, IBinder binder) {
+            if (!bound) return;
+            clearVmConnection();
             vm = (VmService.Connection) binder;
-            vm.observe(MainActivity.this::showState);
+            vm.addObserver(stateObserver);
         }
 
         @Override
         public void onServiceDisconnected(ComponentName name) {
-            vm = null;
+            clearVmConnection();
             showState(null);
         }
     };
+
+    private void clearVmConnection() {
+        if (vm != null) {
+            vm.removeObserver(stateObserver);
+            vm = null;
+        }
+    }
 
     @Override
     @SuppressWarnings("deprecation") // Enable edge-to-edge on Android 11 through 14.
@@ -112,38 +125,12 @@ public final class MainActivity extends Activity {
         status.setMaxWidth(dp(480));
         status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         content.addView(status, new LinearLayout.LayoutParams(-2, -2));
-        backendChoices = createBackendChoices();
-        content.addView(backendChoices, new LinearLayout.LayoutParams(-2, -2));
         stateAction = new Button(this);
         LinearLayout.LayoutParams action = new LinearLayout.LayoutParams(-2, -2);
         action.topMargin = dp(8);
         content.addView(stateAction, action);
         statePanel.addView(content);
         return statePanel;
-    }
-
-    private RadioGroup createBackendChoices() {
-        RadioGroup choices = new RadioGroup(this);
-        RadioButton qemu = backendButton(R.string.vm_backend_qemu);
-        RadioButton uml = backendButton(R.string.vm_backend_uml);
-        choices.addView(qemu);
-        choices.addView(uml);
-        SharedPreferences preferences = getPreferences(MODE_PRIVATE);
-        backend = VmBackend.fromName(preferences.getString(BACKEND, null));
-        choices.check(backend == VmBackend.UML ? uml.getId() : qemu.getId());
-        choices.setOnCheckedChangeListener((group, id) -> {
-            backend = id == uml.getId() ? VmBackend.UML : VmBackend.QEMU;
-            preferences.edit().putString(BACKEND, backend.name()).apply();
-        });
-        return choices;
-    }
-
-    private RadioButton backendButton(int label) {
-        RadioButton button = new RadioButton(this);
-        button.setId(View.generateViewId());
-        button.setText(label);
-        button.setMinHeight(dp(48));
-        return button;
     }
 
     private RippleDrawable controlBackground() {
@@ -164,10 +151,9 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStop() {
         if (shutdownDialog != null) shutdownDialog.dismiss();
-        if (vm != null) vm.observe(null);
+        clearVmConnection();
         if (bound) unbindService(connection);
         bound = false;
-        vm = null;
         showState(null);
         super.onStop();
     }
@@ -188,7 +174,10 @@ public final class MainActivity extends Activity {
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
-        if (hasFocus) updateSystemBars();
+        if (hasFocus) {
+            updateSystemBars();
+            sendClipboardIfFocused();
+        }
     }
 
     private void updateSystemBars() {
@@ -209,7 +198,11 @@ public final class MainActivity extends Activity {
         boolean active = phase == VmService.Phase.STARTING || phase == VmService.Phase.READY;
         controls.setVisibility(active ? View.VISIBLE : View.GONE);
         updateSystemBars();
-        if (phase != VmService.Phase.READY) desktop.disconnect();
+        if (phase != VmService.Phase.READY) {
+            sendClipboardOnFocus = false;
+            clearClipboardTimeout();
+            desktop.disconnect();
+        }
         if (state == null) {
             showStatus(getText(R.string.vm_connecting), 0, null);
             return;
@@ -225,14 +218,12 @@ public final class MainActivity extends Activity {
 
     private void showLaunch(CharSequence detail) {
         showStatus(detail, R.string.vm_start, this::startGuest);
-        if (BuildConfig.HAS_UML) backendChoices.setVisibility(View.VISIBLE);
     }
 
     private void showStatus(CharSequence text, int actionLabel, Runnable action) {
         setKeyboardVisible(false);
         status.setText(text);
         status.setVisibility(text == null || text.length() == 0 ? View.GONE : View.VISIBLE);
-        backendChoices.setVisibility(View.GONE);
         stateAction.setVisibility(action == null ? View.GONE : View.VISIBLE);
         stateAction.setOnClickListener(action == null ? null : view -> action.run());
         if (action != null) stateAction.setText(actionLabel);
@@ -243,18 +234,21 @@ public final class MainActivity extends Activity {
     private void startGuest() {
         if (vm == null || (phase != VmService.Phase.IDLE && phase != VmService.Phase.ERROR)) return;
         showStatus(getText(R.string.vm_starting), 0, null);
-        startForegroundService(VmService.startIntent(this, backend));
+        startForegroundService(new Intent(this, VmService.class));
     }
 
     private void openDesktop() {
         if (vm == null || phase != VmService.Phase.READY) return;
+        clearClipboardTimeout();
         desktop.disconnect();
         showStatus(getText(R.string.vm_connecting_desktop), 0, null);
         desktop.connect(vm.desktopConnector(), () -> {
             statePanel.setVisibility(View.GONE);
             focusDesktop();
-        }, () -> showStatus(getText(R.string.vm_desktop_unavailable),
-                R.string.vm_reconnect, this::openDesktop));
+        }, () -> {
+            clearClipboardTimeout();
+            showStatus(getText(R.string.vm_desktop_unavailable), R.string.vm_reconnect, this::openDesktop);
+        });
     }
 
     private void showControls() {
@@ -267,6 +261,8 @@ public final class MainActivity extends Activity {
                 boolean keyboardVisible = insets != null && insets.isVisible(WindowInsets.Type.ime());
                 addAction(items, keyboardVisible ? R.string.vm_hide_keyboard : R.string.vm_show_keyboard,
                         () -> desktop.post(() -> setKeyboardVisible(!keyboardVisible)));
+                addAction(items, R.string.vm_clipboard_send, () -> sendClipboardOnFocus = true);
+                addAction(items, R.string.vm_clipboard_receive, () -> transferClipboard(false));
             }
             if (!isInMultiWindowMode()) {
                 addAction(items, immersive ? R.string.vm_show_bars : R.string.vm_hide_bars, () -> {
@@ -287,9 +283,82 @@ public final class MainActivity extends Activity {
         popup.setOnDismissListener(dismissed -> {
             menu = null;
             focusDesktop();
+            sendClipboardIfFocused();
         });
         menu = popup;
         popup.show();
+    }
+
+    private void sendClipboardIfFocused() {
+        if (sendClipboardOnFocus && hasWindowFocus() && menu == null) {
+            sendClipboardOnFocus = false;
+            transferClipboard(true);
+        }
+    }
+
+    private void transferClipboard(boolean toUbuntu) {
+        if (clipboardTimeout != null) return;
+        RfbClipboard clipboard = desktop.clipboard();
+        if (clipboard == null || !clipboard.available()) {
+            showClipboardStatus(R.string.vm_clipboard_unavailable);
+            return;
+        }
+        ClipboardManager manager = getSystemService(ClipboardManager.class);
+        if (toUbuntu) sendClipboard(clipboard, manager);
+        else requestClipboard(clipboard, manager);
+    }
+
+    private void sendClipboard(RfbClipboard clipboard, ClipboardManager manager) {
+        ClipData clip = manager.getPrimaryClip();
+        CharSequence text = clip == null || clip.getItemCount() == 0 ? null : clip.getItemAt(0).getText();
+        if (text == null || text.length() == 0) {
+            showClipboardStatus(R.string.vm_clipboard_android_empty);
+            return;
+        }
+        byte[] encoded = RfbClipboard.encodeText(text.toString());
+        if (encoded == null) {
+            showClipboardStatus(R.string.vm_clipboard_unsupported_text);
+            return;
+        }
+        showClipboardStatus(clipboard.send(encoded) ? R.string.vm_clipboard_sent : R.string.vm_clipboard_unavailable);
+    }
+
+    private void requestClipboard(RfbClipboard clipboard, ClipboardManager manager) {
+        Runnable timeout = () -> {
+            clipboardTimeout = null;
+            clipboard.cancelRequest();
+            showClipboardStatus(R.string.vm_clipboard_timed_out);
+        };
+        boolean started = clipboard.request(text -> desktop.post(() -> {
+            if (!finishClipboardTransfer(timeout)) return;
+            if (text == null || text.length() == 0) {
+                showClipboardStatus(R.string.vm_clipboard_ubuntu_empty);
+            } else {
+                manager.setPrimaryClip(ClipData.newPlainText(getText(R.string.vm_desktop), text));
+                if (Build.VERSION.SDK_INT < 33) showClipboardStatus(R.string.vm_clipboard_received);
+            }
+        }));
+        if (started) {
+            clipboardTimeout = timeout;
+            desktop.postDelayed(timeout, CLIPBOARD_TIMEOUT_MS);
+        } else {
+            showClipboardStatus(R.string.vm_clipboard_unavailable);
+        }
+    }
+
+    private boolean finishClipboardTransfer(Runnable timeout) {
+        if (clipboardTimeout != timeout) return false;
+        clearClipboardTimeout();
+        return true;
+    }
+
+    private void clearClipboardTimeout() {
+        if (clipboardTimeout != null) desktop.removeCallbacks(clipboardTimeout);
+        clipboardTimeout = null;
+    }
+
+    private void showClipboardStatus(int message) {
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
     }
 
     private void confirmShutdown() {

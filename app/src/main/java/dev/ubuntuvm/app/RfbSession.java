@@ -14,10 +14,6 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.ThreadPoolExecutor;
-import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 final class RfbSession implements AutoCloseable {
@@ -28,16 +24,16 @@ final class RfbSession implements AutoCloseable {
     private static final int MAX_CURSOR_SIZE = 512;
     private static final int MAX_DELETE_KEYS = 4096;
     private final Object pixelsLock = new Object();
-    private final ThreadPoolExecutor inputThread = new ThreadPoolExecutor(
-            1, 1, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(256));
+    private final RfbInputQueue inputEvents = new RfbInputQueue();
+    private final RfbClipboard clipboard = new RfbClipboard(inputEvents);
     private final Runnable invalidate;
     private final Runnable disconnected;
     private final Consumer<Cursor> cursorChanged;
     private final SharedFramebufferView sharedDisplay;
     private final Consumer<SharedFramebufferView.Mode> sharedMode;
     private volatile LocalSocket socket;
-    private volatile LocalSocket scanoutSocket;
-    private volatile DataOutputStream output;
+    private volatile LocalSocket framebufferSocket;
+    private volatile boolean inputReady;
     private volatile boolean closed;
     private Bitmap pixels;
     private int width, height;
@@ -56,14 +52,11 @@ final class RfbSession implements AutoCloseable {
 
     private record DesktopInfo(int width, int height, boolean inputOnly) {}
 
-    @FunctionalInterface
-    interface Connector {
-        LocalSocket open(VmEngine.DesktopChannel channel) throws IOException;
-    }
+    enum DesktopChannel { INPUT, FRAMEBUFFER }
 
     @FunctionalInterface
-    private interface Message {
-        void write(DataOutputStream output) throws IOException;
+    interface Connector {
+        LocalSocket open(DesktopChannel channel) throws IOException;
     }
 
     void start(Connector connector, Runnable firstFrame) {
@@ -72,7 +65,7 @@ final class RfbSession implements AutoCloseable {
     }
 
     private void read(Connector connector) {
-        try (LocalSocket connection = connector.open(VmEngine.DesktopChannel.INPUT)) {
+        try (LocalSocket connection = connector.open(DesktopChannel.INPUT)) {
             socket = connection;
             if (closed) return;
             connection.setSoTimeout(5000);
@@ -80,26 +73,18 @@ final class RfbSession implements AutoCloseable {
             DataOutputStream stream = new DataOutputStream(connection.getOutputStream());
             DesktopInfo desktop = handshake(input, stream);
             if (desktop.inputOnly()) {
-                LocalSocket shared = sharedDisplay == null ? null :
-                        connector.open(VmEngine.DesktopChannel.FRAMEBUFFER);
-                if (shared != null) {
-                    readShared(shared, stream);
-                    return;
-                }
                 if (closed) return;
-                try (LocalSocket scanout = connector.open(VmEngine.DesktopChannel.SCANOUT)) {
-                    scanoutSocket = scanout;
+                try (LocalSocket framebuffer = connector.open(DesktopChannel.FRAMEBUFFER)) {
+                    framebufferSocket = framebuffer;
                     if (closed) return;
-                    scanout.setSoTimeout(5000);
-                    DataInputStream displayInput =
-                            new DataInputStream(new BufferedInputStream(scanout.getInputStream()));
-                    DataOutputStream displayOutput = new DataOutputStream(scanout.getOutputStream());
-                    DesktopInfo display = handshake(displayInput, displayOutput);
-                    cursorChanged.accept(null);
-                    readFrames(scanout, displayInput, displayOutput, stream, display);
+                    RfbMessages.configureEncodings(stream, true);
+                    connection.setSoTimeout(0);
+                    startInput(stream);
+                    new Thread(() -> readClipboardMessages(input), "Ubuntu clipboard reader").start();
+                    readShared(framebuffer);
                 }
             } else {
-                readFrames(connection, input, stream, stream, desktop);
+                readFrames(connection, input, stream, desktop);
             }
         } catch (IOException error) {
             if (!closed) {
@@ -111,52 +96,47 @@ final class RfbSession implements AutoCloseable {
         }
     }
 
-    private void readShared(LocalSocket connection, DataOutputStream inputEvents) throws IOException {
-        try (connection) {
-            scanoutSocket = connection;
-            if (closed) return;
-            connection.setSoTimeout(5000);
-            try (SharedFramebuffer framebuffer = new SharedFramebuffer(connection)) {
-                SharedFramebufferView.Mode mode = null;
-                boolean started = false;
-                output = inputEvents;
-                while (!closed) {
-                    SharedFramebuffer.Frame frame = framebuffer.receive();
-                    boolean resized = false;
-                    boolean fallback = !frame.usable();
-                    if (frame.hasDamage() && !fallback) {
-                        if (mode == null || mode.hardware() != frame.hardware()
-                                || mode.width() != frame.width() || mode.height() != frame.height()) {
-                            if (mode != null && mode.hardware() && !frame.hardware()) framebuffer.useSoftware();
-                            mode = new SharedFramebufferView.Mode(frame.hardware(), frame.width(), frame.height());
-                            sharedMode.accept(mode);
-                        }
-                        try {
-                            Surface surface = sharedDisplay.awaitSurface(mode);
-                            if (closed) return;
-                            fallback = !framebuffer.present(surface, frame);
-                        } catch (IOException error) {
-                            if (!frame.hardware()) throw error;
-                            if (closed) return;
-                            fallback = true;
-                        }
-                        if (!fallback) {
-                            synchronized (pixelsLock) {
-                                resized = width != frame.width() || height != frame.height();
-                                width = frame.width();
-                                height = frame.height();
-                            }
+    private void readShared(LocalSocket connection) throws IOException {
+        connection.setSoTimeout(5000);
+        try (SharedFramebuffer framebuffer = new SharedFramebuffer(connection)) {
+            SharedFramebufferView.Mode mode = null;
+            boolean started = false;
+            while (!closed) {
+                SharedFramebuffer.Frame frame = framebuffer.receive();
+                boolean resized = false;
+                boolean fallback = !frame.usable();
+                if (frame.hasDamage() && !fallback) {
+                    if (mode == null || mode.hardware() != frame.hardware()
+                            || mode.width() != frame.width() || mode.height() != frame.height()) {
+                        if (mode != null && mode.hardware() && !frame.hardware()) framebuffer.useSoftware();
+                        mode = new SharedFramebufferView.Mode(frame.hardware(), frame.width(), frame.height());
+                        sharedMode.accept(mode);
+                    }
+                    try {
+                        Surface surface = sharedDisplay.awaitSurface(mode);
+                        if (closed) return;
+                        fallback = !framebuffer.present(surface, frame);
+                    } catch (IOException error) {
+                        if (!frame.hardware()) throw error;
+                        if (closed) return;
+                        fallback = true;
+                    }
+                    if (!fallback) {
+                        synchronized (pixelsLock) {
+                            resized = width != frame.width() || height != frame.height();
+                            width = frame.width();
+                            height = frame.height();
                         }
                     }
-                    if (frame.cursorChanged()) cursorChanged.accept(framebuffer.cursor(frame));
-                    framebuffer.acknowledge(fallback);
-                    if (frame.hasDamage() && !fallback && !started) {
-                        connection.setSoTimeout(0);
-                        frameReady();
-                        started = true;
-                    }
-                    if (resized) invalidate.run();
                 }
+                if (frame.cursorChanged()) cursorChanged.accept(framebuffer.cursor(frame));
+                framebuffer.acknowledge(fallback);
+                if (frame.hasDamage() && !fallback && !started) {
+                    connection.setSoTimeout(0);
+                    frameReady();
+                    started = true;
+                }
+                if (resized) invalidate.run();
             }
         } catch (LinkageError error) {
             throw new IOException("Cannot initialize the shared framebuffer.", error);
@@ -166,13 +146,24 @@ final class RfbSession implements AutoCloseable {
         }
     }
 
+    private void readClipboardMessages(DataInputStream input) {
+        try {
+            while (!closed) readServerMessage(input, input.readUnsignedByte());
+        } catch (IOException error) {
+            if (!closed) {
+                Log.w("UbuntuVM", "Desktop input connection failed.", error);
+                closeSockets();
+            }
+        }
+    }
+
     private void readFrames(LocalSocket connection, DataInputStream input, DataOutputStream stream,
-                            DataOutputStream inputEvents, DesktopInfo desktop)
+                            DesktopInfo desktop)
             throws IOException {
         replaceFramebuffer(desktop.width(), desktop.height());
         RfbMessages.configureFramebuffer(stream);
         RfbMessages.requestUpdate(stream, desktop.width(), desktop.height(), false);
-        output = inputEvents;
+        startInput(stream);
         int[] colors = new int[MAX_DIMENSION * ROWS_PER_COPY];
         byte[] wire = new byte[colors.length * 4];
         boolean started = false;
@@ -245,10 +236,7 @@ final class RfbSession implements AutoCloseable {
             throws IOException {
         int type;
         while ((type = input.readUnsignedByte()) != 0) {
-            if (type == 2) continue;
-            if (type != 3) throw new IOException("Unsupported RFB server message.");
-            skip(input, 3);
-            skip(input, input.readInt());
+            readServerMessage(input, type);
         }
         input.readUnsignedByte();
         int count = input.readUnsignedShort();
@@ -292,6 +280,14 @@ final class RfbSession implements AutoCloseable {
         }
         if (cursorUpdated) cursorChanged.accept(cursor);
         return updated;
+    }
+
+    private void readServerMessage(DataInputStream input, int type) throws IOException {
+        switch (type) {
+            case 2 -> { } // Bell.
+            case 3 -> clipboard.read(input);
+            default -> throw new IOException("Unsupported RFB server message.");
+        }
     }
 
     private static Cursor readCursor(DataInputStream input, int x, int y, int width, int height)
@@ -347,17 +343,21 @@ final class RfbSession implements AutoCloseable {
         }
     }
 
-    void key(int keysym, boolean pressed) {
-        send(out -> RfbMessages.key(out, keysym, pressed));
+    void key(int code, int keysym, boolean pressed, boolean repeat) {
+        if (inputReady) inputEvents.key(code, keysym, pressed, repeat);
     }
 
-    void typeText(String text) {
-        if (!text.isEmpty()) send(out -> RfbMessages.typeText(out, text));
+    boolean typeText(CharSequence text) {
+        return text.length() == 0 || (inputReady && inputEvents.typeText(text));
     }
 
-    void deleteText(int before, int after) {
-        if (before == 0 && after == 0) return;
-        send(out -> {
+    RfbClipboard clipboard() {
+        return clipboard;
+    }
+
+    boolean deleteText(int before, int after) {
+        if (!inputReady) return false;
+        return inputEvents.offer(out -> {
             for (int i = 0; i < Math.min(before, MAX_DELETE_KEYS); i++) {
                 RfbMessages.stroke(out, RfbMessages.BACKSPACE);
             }
@@ -368,6 +368,7 @@ final class RfbSession implements AutoCloseable {
     }
 
     void pointer(float relativeX, float relativeY, int buttons, int wheel) {
+        if (!inputReady) return;
         int width;
         int height;
         synchronized (pixelsLock) {
@@ -377,46 +378,45 @@ final class RfbSession implements AutoCloseable {
         }
         int x = Math.min(width - 1, Math.max(0, (int) (relativeX * width)));
         int y = Math.min(height - 1, Math.max(0, (int) (relativeY * height)));
-        send(out -> {
-            if (wheel != 0) RfbMessages.pointer(out, x, y, buttons | wheel);
-            RfbMessages.pointer(out, x, y, buttons);
-        });
+        inputEvents.pointer(x, y, buttons, wheel);
     }
 
-    private void send(Message message) {
-        DataOutputStream stream = output;
-        if (stream == null || closed) return;
-        try {
-            inputThread.execute(() -> {
-                try {
-                    synchronized (stream) {
-                        message.write(stream);
-                    }
-                } catch (IOException error) {
-                    closeSockets();
-                }
-            });
-        } catch (RejectedExecutionException full) {
-            closeSockets();
-        }
+    private void startInput(DataOutputStream stream) {
+        inputReady = true;
+        new Thread(() -> {
+            try {
+                inputEvents.write(stream);
+            } catch (InterruptedException error) {
+                Thread.currentThread().interrupt();
+            } catch (IOException error) {
+                inputEvents.close();
+                closeSockets();
+            }
+        }, "Ubuntu desktop input").start();
     }
 
     @Override
     public void close() {
         closed = true;
-        inputThread.shutdownNow();
+        clipboard.close();
+        inputEvents.close();
         closeSockets();
     }
 
     private void closeSockets() {
         closeSocket(socket);
-        closeSocket(scanoutSocket);
+        closeSocket(framebufferSocket);
     }
 
     private static void closeSocket(LocalSocket current) {
         if (current != null) {
             try {
                 current.shutdownInput();
+            } catch (IOException ignored) {
+                // The connection may already be closed.
+            }
+            try {
+                current.shutdownOutput();
             } catch (IOException ignored) {
                 // The connection may already be closed.
             }

@@ -10,7 +10,6 @@ import android.os.Build;
 import java.io.DataInputStream;
 import java.io.File;
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.RandomAccessFile;
 import java.net.Inet4Address;
 import java.net.InetAddress;
@@ -27,9 +26,36 @@ final class GuestRuntime {
 
     private GuestRuntime() {}
 
-    static void requireArm64() throws VmEngine.StartupException {
+    static final class StartupException extends IOException {
+        final int messageId;
+
+        StartupException(int messageId) {
+            this.messageId = messageId;
+        }
+    }
+
+    static final class StartupCancelledException extends IOException {}
+
+    static final class StartupCancellation {
+        private volatile boolean cancelled;
+
+        synchronized void cancel() {
+            cancelled = true;
+        }
+
+        void throwIfCancelled() throws StartupCancelledException {
+            if (cancelled) throw new StartupCancelledException();
+        }
+
+        synchronized Process launch(ProcessBuilder builder) throws IOException {
+            throwIfCancelled();
+            return builder.start();
+        }
+    }
+
+    static void requireArm64() throws StartupException {
         if (!Arrays.asList(Build.SUPPORTED_ABIS).contains("arm64-v8a")) {
-            throw new VmEngine.StartupException(R.string.vm_requires_arm64);
+            throw new StartupException(R.string.vm_requires_arm64);
         }
     }
 
@@ -51,25 +77,9 @@ final class GuestRuntime {
         return parameters;
     }
 
-    static File diskDirectory(Context context) {
-        return new File(context.getFilesDir(), "vm");
-    }
-
-    static void installBootAsset(Context context, File directory, String name) throws IOException {
-        File file = new File(directory, name);
-        File temporary = new File(directory, name + ".part");
-        Files.createDirectories(file.toPath().getParent());
-        try (InputStream source = context.getAssets().open("runtime/" + name)) {
-            Files.copy(source, temporary.toPath(), StandardCopyOption.REPLACE_EXISTING);
-            Files.move(temporary.toPath(), file.toPath(),
-                    StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-        } finally {
-            Files.deleteIfExists(temporary.toPath());
-        }
-    }
-
-    static File prepareDisk(Context context) throws IOException {
-        File directory = diskDirectory(context);
+    static synchronized File prepareDisk(Context context, StartupCancellation startup) throws IOException {
+        startup.throwIfCancelled();
+        File directory = new File(context.getFilesDir(), "vm");
         Files.createDirectories(directory.toPath());
         File file = new File(directory, "system.img");
         if (file.exists()) return file;
@@ -81,6 +91,19 @@ final class GuestRuntime {
         }
 
         File temporary = new File(directory, "system.img.part");
+        try {
+            extractDisk(context, temporary, startup);
+            startup.throwIfCancelled();
+            Files.move(temporary.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE);
+            return file;
+        } finally {
+            Files.deleteIfExists(temporary.toPath());
+        }
+    }
+
+    private static void extractDisk(Context context, File temporary, StartupCancellation startup)
+            throws IOException {
+        startup.throwIfCancelled();
         try (DataInputStream source = new DataInputStream(
                 new GZIPInputStream(context.getAssets().open("runtime/system.imgz")));
              RandomAccessFile disk = new RandomAccessFile(temporary, "rw")) {
@@ -88,6 +111,7 @@ final class GuestRuntime {
             byte[] buffer = new byte[64 * 1024];
             long position = 0;
             while (position < DISK_SIZE) {
+                startup.throwIfCancelled();
                 int count = (int) Math.min(buffer.length, DISK_SIZE - position);
                 source.readFully(buffer, 0, count);
                 int first = 0;
@@ -96,15 +120,12 @@ final class GuestRuntime {
                 else disk.seek(position + count);
                 position += count;
             }
-            if (source.read() != -1) throw new VmEngine.StartupException(R.string.vm_image_too_large);
+            startup.throwIfCancelled();
+            if (source.read() != -1) throw new StartupException(R.string.vm_image_too_large);
             disk.setLength(position);
+            startup.throwIfCancelled();
             disk.getFD().sync();
-        } catch (IOException error) {
-            Files.deleteIfExists(temporary.toPath());
-            throw error;
         }
-        Files.move(temporary.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE);
-        return file;
     }
 
     static LocalSocket connect(File path) throws IOException {

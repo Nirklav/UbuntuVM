@@ -1,23 +1,53 @@
 # UbuntuVM
 
-UbuntuVM is a standalone Android app that runs an Ubuntu desktop locally on the Galaxy Z Fold8, with Samsung DeX support as a project goal. It uses QEMU with TCG to run Ubuntu and Xfce.
+UbuntuVM is a standalone Android app that runs Ubuntu with the GNOME desktop locally on the Galaxy Z Fold8 using ARM64 User-Mode Linux (UML), with Samsung DeX support as a project goal.
 
-An Android foreground service manages the virtual machine. On a disk built with virtio-gpu support, Xorg drives the virtual display. UML can render through VirGL and sends changed pixels through a shared framebuffer. QEMU uses RFB over a private Unix socket. A separate connection forwards keyboard and pointer events to X11 through TigerVNC. Older disks use TigerVNC for both frames and input. Ubuntu accesses the internet through libslirp and receives the current time and available IPv4 DNS servers from Android at boot.
+An Android foreground service manages UML. On a disk built with virtio-gpu support, Xorg drives the virtual display and UML sends changed pixels through a shared framebuffer. TigerVNC forwards keyboard and pointer events to X11 and also sends frames on older disks. Ubuntu accesses the internet through libslirp and receives the current time and available IPv4 DNS servers from Android at boot.
 
 ## Build
 
 - Android SDK Platform 36.1, Build Tools 36.0.0, and JDK 17 or later.
 - Docker with Linux ARM64 container support to build the guest image.
+- An x86_64 Linux build host with Android NDK r30, Git, Make, bc, Bison, Flex, Python 3, and the ELF and OpenSSL development libraries for the UML desktop kernel.
 
 ```powershell
 docker build --platform linux/arm64 --target artifact --output type=local,dest=build/ubuntu-runtime build-ubuntu
-docker build --platform linux/amd64 --target artifact --output type=local,dest=build/qemu-android -f build-qemu/Dockerfile.android build-qemu
+docker build --platform linux/amd64 --target artifact --output type=local,dest=build/qemu-android -f build-uml/android-services/Dockerfile.android build-uml/android-services
+```
+
+Build the UML desktop runtime on the Linux host. Run the command from the repository root and use a work directory on the Linux filesystem.
+
+```sh
+NDK=/opt/android-ndk-r30 bash build-uml/build-probe.sh /tmp/ubuntuvm-uml-work desktop
+```
+
+Assemble the app and run lint from the repository root.
+
+```powershell
 .\gradlew.bat :app:assembleDebug :app:lintDebug -PwithVm=true
 ```
 
-Install `app/build/outputs/apk/debug/app-debug.apk` on an ARM64 device running Android 11 or later and select **Start Ubuntu**. On first launch, the app extracts the disk image, boots Ubuntu, and opens Xfce. The Ubuntu disk is saved between sessions.
+`-PwithUml=true` is an alias for `-PwithVm=true`. To check the interface on an x86_64 emulator, build `:app:assembleDebug` without either flag.
+
+Install `app/build/outputs/apk/debug/app-debug.apk` on an ARM64 device running Android 11 or later and select **Start Ubuntu**. On first launch, the app extracts the disk image, boots Ubuntu, and opens the Ubuntu GNOME session on Xorg. The Ubuntu disk is saved between sessions.
+
+The app keeps its `dev.ubuntuvm.app` application ID and uses the existing disk at `files/vm/system.img`. If an earlier combined build created only `files/uml/system.img`, UbuntuVM moves that disk to `files/vm/system.img`. If both disks exist, UbuntuVM opens `files/vm/system.img` and leaves the other disk at `files/uml/system.img`.
+
+The bundled GNOME session is available when UbuntuVM creates a disk from the new image. An existing disk boots the desktop installed on that disk.
 
 The translucent button on the right edge of the desktop opens the VM controls. Use this menu to reconnect to the desktop, minimize the app, or shut down Ubuntu. In full-screen mode, the menu can also show the Android system bars.
+
+New UbuntuVM disks also let `ubuntu` shut down from the GNOME system menu without a password. For an existing UbuntuVM disk that prompts for a password, run this once in the Ubuntu terminal.
+
+```sh
+sudo tee /etc/polkit-1/rules.d/49-ubuntuvm-poweroff.rules >/dev/null <<'EOF'
+polkit.addRule(function(action, subject) {
+    if (subject.user === "ubuntu" && action.id === "org.freedesktop.login1.power-off") {
+        return polkit.Result.YES;
+    }
+});
+EOF
+```
 
 With a mouse or trackpad, the pointer uses Ubuntu's cursor shape over the desktop and the Android cursor over the VM controls.
 
@@ -25,7 +55,16 @@ The touchscreen works as a touchpad. Swipe with one finger to move the pointer r
 
 To type with the Android keyboard, select the text field in Ubuntu and choose **Show keyboard** in the VM controls. Choose **Hide keyboard** to restore the full desktop area.
 
-The Android build pins QEMU 11.1.3, libslirp 4.9.7, Pixman 0.46.4, and NDK r30. The `build-qemu/bionic-shm.patch` patch uses QEMU's existing `memfd` implementation for anonymous shared memory on Bionic. Android extracts QEMU and its native launcher at installation. To check the interface on an x86_64 emulator, build `:app:assembleDebug` with the default options.
+To copy text between Android and Ubuntu, copy it in the source app and choose **Send clipboard to Ubuntu** or **Get clipboard from Ubuntu** in the VM controls. Then paste in the destination app. Both commands support Unicode and multiline text and run on demand.
+
+New UbuntuVM disks include TigerVNC 1.16.2. To enable the clipboard on an existing Ubuntu 24.04 disk, copy [install-tigervnc.sh](build-ubuntu/install-tigervnc.sh) into Ubuntu and run these commands in the guest terminal. Then shut down Ubuntu and start it again.
+
+```sh
+sudo apt update
+sudo sh install-tigervnc.sh
+```
+
+The Android UML services build uses the standalone `contrib/vhost-user-gpu` code from QEMU 11.1.3 for graphics and libslirp 4.9.7 for networking. It also pins Pixman 0.46.4, virglrenderer 1.3.0, and NDK r30. Android extracts the UML executables and launcher at installation.
 
 ## Install Firefox
 
@@ -80,11 +119,11 @@ The guest uses the ARM64 Firefox DEB from Mozilla. [Mozilla installation guide](
 ## Test the guest on a PC
 
 ```powershell
-docker build -t ubuntuvm-host-qemu -f build-qemu/Dockerfile.host build-qemu
-docker run --rm --network none --mount "type=bind,source=$($PWD.Path),target=/src,readonly" ubuntuvm-host-qemu python3 /src/build-qemu/smoke.py /src/build/ubuntu-runtime
+docker build -t ubuntuvm-host-qemu -f build-ubuntu/Dockerfile.smoke build-ubuntu
+docker run --rm --network none --mount "type=bind,source=$($PWD.Path),target=/src,readonly" ubuntuvm-host-qemu python3 /src/build-ubuntu/smoke.py /src/build/ubuntu-runtime
 ```
 
-The smoke test boots a temporary copy of the disk image, checks Xfce frames and the cursor from QEMU's virtio-gpu display, opens and closes the desktop menu with mouse and keyboard input, and shuts down the guest through QMP. Use `--legacy` to exercise the TigerVNC desktop path. On a Linux build host with Python 3 and `qemu-system-aarch64`, run the test directly with `python3 build-qemu/smoke.py build/ubuntu-runtime`.
+The smoke test boots a temporary copy of the disk image, checks GNOME frames and the cursor from QEMU's virtio-gpu display, opens and closes the calendar with mouse and keyboard input, and shuts down the guest through QMP. Use `--legacy` to exercise the TigerVNC desktop path. On a Linux build host with Python 3 and `qemu-system-aarch64`, run the test directly with `python3 build-ubuntu/smoke.py build/ubuntu-runtime`.
 
 ## UML compatibility probe
 
@@ -106,23 +145,11 @@ Install `uml-probe/build/outputs/apk/debug/uml-probe-debug.apk` on an ARM64 Andr
 
 The build checks out the pinned ARM64 UML source and applies the guest RAM patch in `build-uml/android-physmem.patch`, adapted from Podroid under GPL-2.0. [Pinned ARM64 UML kernel source](https://github.com/zalexdev/linux-um-arm64/tree/32e5e10b81d8882bdaf77b71e4106a941840c750)
 
-## Build with QEMU and experimental UML
+## UML runtime
 
-Build the regular Ubuntu disk and Android QEMU runtime first. The Android runtime build also produces the standalone UML network and graphics services. The UML supervisor starts the ARM64 kernel, attaches the guest Ethernet socket directly to libslirp, and sends virtio-gpu commands to the graphics service over a private vhost-user socket. The graphics service uses virglrenderer 1.3.0 with Android EGL and OpenGL ES when it can initialize a GLES 3 context. It advertises the 2D feature set if EGL initialization fails. On supported devices, VirGL blits changed regions into a pool of Android hardware buffers for SurfaceFlinger to display. The service uses a shared-memory framebuffer for 2D and when hardware buffer output is unavailable. Check Android logs for `UML VirGL scanout: using AHardwareBuffer` to see when the graphics service selects this path. TigerVNC forwards keyboard and mouse events to X11.
+The UML supervisor starts the ARM64 kernel, attaches the guest Ethernet socket directly to libslirp, and connects the guest's virtio-gpu device to the graphics service over a private vhost-user socket. The graphics service uses virglrenderer with Android EGL and OpenGL ES when it can initialize a GLES 3 context. It advertises the 2D feature set if EGL initialization fails. On supported devices, VirGL blits changed regions into a pool of Android hardware buffers for SurfaceFlinger to display. The service uses a shared-memory framebuffer for 2D and when hardware buffer output is unavailable. Check Android logs for `UML VirGL scanout: using AHardwareBuffer` to see when the graphics service selects this path.
 
-On the Linux build host, build the UML desktop kernel. It enables SMP with a maximum of eight virtual CPUs. The pinned ARM64 port uses one fewer CPU than the host reports by default, with a minimum of one. If UML falls back to ptrace, it runs with one CPU. The management console requests an orderly shutdown through the guest's `/sbin/poweroff`.
-
-```sh
-NDK=/opt/android-ndk-r30 bash build-uml/build-probe.sh /tmp/ubuntuvm-uml-work desktop
-```
-
-```powershell
-.\gradlew.bat :app:assembleDebug :app:lintDebug -PwithUml=true
-```
-
-Install `app/build/outputs/apk/debug/app-debug.apk` and open **UbuntuVM**. Select **QEMU** or **UML (experimental)** and choose **Start Ubuntu**. The app remembers the selection. Shut down Ubuntu to choose another engine.
-
-Both engines use the same Ubuntu disk, including installed software and files. An update uses the existing QEMU disk for both engines. If only an earlier combined build's UML disk exists, UbuntuVM moves that disk into the shared location. If both disks exist, the earlier UML disk remains in its original directory. The standalone UbuntuVM UML app has its own Android application ID and data directory.
+UbuntuVM starts the UML desktop with 4 GiB of guest RAM and four virtual CPUs. If UML falls back to ptrace, it runs with one CPU. The management console requests an orderly shutdown through the guest's `/sbin/poweroff`.
 
 ### Firefox graphics and video on UML
 
@@ -145,7 +172,7 @@ sh build-ubuntu/package-acceleration.sh /tmp/ubuntuvm-guest-ffmpeg build/ubuntuv
 
 ### Firefox tab crashes fixed in ARM64 UML
 
-Before applying the local kernel patch, Firefox 161 could open its main window under ARM64 UML but display **Tab crash reporter** when loading a page. The failure reproduced on Android with a fresh Firefox profile and a local HTML page, including in headless mode. Firefox loaded a local test page successfully under QEMU.
+Before applying the local kernel patch, Firefox 161 could open its main window under ARM64 UML but display **Tab crash reporter** when loading a page. The failure reproduced on Android with a fresh Firefox profile and a local HTML page, including in headless mode.
 
 On Android, `strace` showed the Firefox content process receiving `SIGSYS` with `si_code=SYS_SECCOMP` during `openat`, then calling `exit_group(1)`. An independent seccomp test on the same device reported `si_call_addr=0x6004b1a0` and a saved guest program counter of `0x2732e4`. The kernel symbol map placed `0x6004b1a0` inside UML's `switch_threads`. ARM64 UML defines `KSTK_EIP` using the kernel's saved context-switch state. `force_sig_seccomp` uses that value for `si_call_addr`. Firefox's handler checks that the reported address matches the saved program counter and terminates the content process on a mismatch. [ARM64 UML register definitions](https://github.com/zalexdev/linux-um-arm64/blob/32e5e10b81d8882bdaf77b71e4106a941840c750/arch/arm64/um/asm/processor.h#L43), [Firefox SIGSYS handler](https://github.com/mozilla/gecko-dev/blob/master/security/sandbox/chromium/sandbox/linux/seccomp-bpf/trap.cc#L155-L185)
 

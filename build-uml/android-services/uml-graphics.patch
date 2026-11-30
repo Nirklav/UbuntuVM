@@ -1,7 +1,7 @@
 diff --git a/meson.build b/meson.build
 --- a/meson.build
 +++ b/meson.build
-@@ -4502,6 +4502,19 @@
+@@ -4502,6 +4502,25 @@
    endif
  endif
  
@@ -12,8 +12,14 @@ diff --git a/meson.build b/meson.build
 +  if android.found()
 +    uml_gpu_deps += [android]
 +  endif
-+  executable('uml-graphics', files(uml_gpu_dir / 'vhost-user-gpu.c',
-+             uml_gpu_dir / 'vugbm.c', uml_gpu_dir / 'virgl.c', 'hw/display/edid-generate.c'),
++  uml_gpu_sources = files(uml_gpu_dir / 'vhost-user-gpu.c',
++                          uml_gpu_dir / 'vugbm.c', uml_gpu_dir / 'virgl.c',
++                          'hw/display/edid-generate.c')
++  # The standalone build omits the block layer that normally provides these helpers.
++  if not have_block
++    uml_gpu_sources += files('util/iov.c', 'util/bufferiszero.c')
++  endif
++  executable('uml-graphics', uml_gpu_sources,
 +             c_args: ['-DUBUNTUVM_UML_GPU', '-DUBUNTUVM_UML_VIRGL'],
 +             dependencies: uml_gpu_deps)
 +endif

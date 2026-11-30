@@ -31,7 +31,7 @@ def read_exact(stream, length):
 
 def connect_rfb(stack, path):
     sock = stack.enter_context(socket.socket(socket.AF_UNIX))
-    sock.settimeout(15)
+    sock.settimeout(30)
     sock.connect(str(path))
     stream = stack.enter_context(sock.makefile("rb"))
     greeting = read_exact(stream, 12)
@@ -92,52 +92,50 @@ def verify_desktop(root, screenshot, legacy):
                               0, 255, 16, 8, 0, 0, 0, 0))
         display.sendall(pixel_format + struct.pack(">BBHii", 2, 0, 2, 0, -239))
 
-        request = struct.pack(">BBHHHH", 3, 1, 0, 0, width, height)
-        display.sendall(struct.pack(">BBHHHH", 3, 0, 0, 0, width, height))
+        full_request = struct.pack(">BBHHHH", 3, 0, 0, 0, width, height)
         rgb = bytearray(width * height * 3)
         frame_received = cursor_received = False
-        x, y = width // 4, height // 3
-        for _ in range(8):
+        x, y = width // 2, 12
+        events.sendall(struct.pack(">BBHH", 5, 0, x, y))
+        deadline = time.monotonic() + 70
+        while time.monotonic() < deadline:
+            display.sendall(full_request)
             cursor_received |= read_frame(stream, rgb, width, height)
-            if not frame_received and len(set(rgb)) > 8:
-                frame_received = True
-                events.sendall(struct.pack(">BBHH", 5, 0, x, y))
+            frame_received = frame_received or len(set(rgb)) > 8
             if frame_received and cursor_received:
                 break
-            display.sendall(request)
-        assert frame_received, "Xfce frame contains almost no color data"
-        assert cursor_received, "The display did not send a separate cursor shape"
+            time.sleep(0.5)
         if screenshot:
             screenshot.write_bytes(f"P6\n{width} {height}\n255\n".encode() + rgb)
-        print(f"Received a nonblank Xfce frame at {width}x{height} and a separate cursor.", flush=True)
-        if legacy:
-            return
+        assert frame_received, "GNOME frame contains almost no color data"
+        assert cursor_received, "The display did not send a separate cursor shape"
+        print(f"Received a nonblank GNOME frame at {width}x{height} and a separate cursor.", flush=True)
 
-        # Opening the desktop context menu should change pixels near the pointer.
-        row = (y + 16) * width * 3
-        menu_area = slice(row + (x + 12) * 3, row + (x + 100) * 3)
+        # The calendar covers this row below the notification banners.
+        row = 220 * width * 3
+        menu_area = slice(row + (x - 80) * 3, row + (x + 80) * 3)
         original = rgb[menu_area]
-        display.sendall(request)
         started = time.monotonic()
-        events.sendall(struct.pack(">BBHHBBHH", 5, 4, x, y, 5, 0, x, y))
-        for _ in range(8):
+        events.sendall(struct.pack(">BBHHBBHH", 5, 1, x, y, 5, 0, x, y))
+        for _ in range(30):
+            display.sendall(full_request)
             read_frame(stream, rgb, width, height)
             if rgb[menu_area] != original:
                 elapsed_ms = (time.monotonic() - started) * 1000
-                print(f"Received a new Xfce frame {elapsed_ms:.0f} ms after a right-click.", flush=True)
+                print(f"GNOME opened the calendar after {elapsed_ms:.0f} ms.", flush=True)
                 break
-            display.sendall(request)
+            time.sleep(0.25)
         else:
             raise AssertionError("Desktop input did not update the displayed frame")
 
-        display.sendall(request)
         events.sendall(struct.pack(">BBHIBBHI", 4, 1, 0, 0xff1b, 4, 0, 0, 0xff1b))
-        for _ in range(8):
+        for _ in range(30):
+            display.sendall(full_request)
             read_frame(stream, rgb, width, height)
             if rgb[menu_area] == original:
-                print("Escape closed the Xfce context menu.", flush=True)
+                print("Escape closed the GNOME calendar.", flush=True)
                 return
-            display.sendall(request)
+            time.sleep(0.25)
         raise AssertionError("The displayed frame did not reflect a key press")
 
 
@@ -176,7 +174,7 @@ def main(artifacts, screenshot, legacy):
         with log.open("wb") as output:
             qemu = subprocess.Popen([
                 "qemu-system-aarch64", "-machine", "virt", "-accel", "tcg,thread=multi",
-                "-cpu", "max", "-smp", "2", "-m", "2048", "-display", "none", "-nodefaults",
+                "-cpu", "max", "-smp", "4", "-m", "2048", "-display", "none", "-nodefaults",
                 "-device", "virtio-gpu-pci,xres=1600,yres=900", "-vnc", "unix:scanout.sock",
                 "-serial", "stdio", "-monitor", "none", "-qmp", "unix:qmp.sock,server=on,wait=off",
                 "-kernel", str(artifacts / "kernel"), "-initrd", str(artifacts / "initrd"),
@@ -187,7 +185,7 @@ def main(artifacts, screenshot, legacy):
                 "-device", "virtio-net-pci,netdev=net,romfile=",
             ], cwd=root, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT)
             try:
-                wait_for(log, b"Ready!", qemu, 150)
+                wait_for(log, b"Ready!", qemu, 240)
                 verify_desktop(root, screenshot, legacy)
                 shut_down(root / "qmp.sock")
                 assert qemu.wait(timeout=30) == 0

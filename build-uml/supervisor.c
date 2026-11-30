@@ -16,6 +16,8 @@
 
 #define GPU_SOCKET "virtio-gpu.sock"
 #define FRAMEBUFFER_SOCKET "framebuffer.sock"
+#define SHUTDOWN_TIMEOUT_MS 15000
+#define EXIT_SHUTDOWN_TIMEOUT 124 /* VmService.UML_SHUTDOWN_TIMEOUT_EXIT */
 
 static void prepare_child(pid_t parent, int fd)
 {
@@ -102,6 +104,8 @@ int main(int argc, char **argv)
     sigaddset(&signals, SIGINT);
     sigaddset(&signals, SIGHUP);
     sigaddset(&signals, SIGCHLD);
+    /* Keep cleaning up if the Android process closes the console pipe. */
+    sigaddset(&signals, SIGPIPE);
     int network[2];
     if (sigprocmask(SIG_BLOCK, &signals, NULL) < 0 ||
             socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, network) < 0) {
@@ -199,24 +203,28 @@ int main(int argc, char **argv)
         if (collect(guest, &status)) {
             terminate(router);
             terminate(graphics);
-            return WIFEXITED(status) && router > 0 && graphics > 0 ? WEXITSTATUS(status) : 1;
+            if (WIFEXITED(status) && router > 0 && graphics > 0) {
+                int exit_code = WEXITSTATUS(status);
+                if (exit_code != EXIT_SHUTDOWN_TIMEOUT) return exit_code;
+            }
+            return EXIT_FAILURE;
         }
         if (router > 0 && collect(router, &backend_status)) {
             fputs("UML network router exited.\n", stderr);
             router = -1;
             if (!deadline)
-                deadline = milliseconds() + 15000;
+                deadline = milliseconds() + SHUTDOWN_TIMEOUT_MS;
         }
         if (graphics > 0 && collect(graphics, &backend_status)) {
             fputs("UML graphics backend exited.\n", stderr);
             graphics = -1;
             if (!deadline)
-                deadline = milliseconds() + 15000;
+                deadline = milliseconds() + SHUTDOWN_TIMEOUT_MS;
         }
         if (!deadline && poll(&input, 1, 0) > 0) {
             char command;
             if (read(STDIN_FILENO, &command, 1) == 1 && command == 'q')
-                deadline = milliseconds() + 15000;
+                deadline = milliseconds() + SHUTDOWN_TIMEOUT_MS;
             else
                 input.fd = -1;
         }
@@ -229,11 +237,11 @@ int main(int argc, char **argv)
         struct timespec delay = { .tv_nsec = 200000000 };
         int signal = sigtimedwait(&signals, NULL, &delay);
         if ((signal == SIGTERM || signal == SIGINT || signal == SIGHUP) && !deadline)
-            deadline = milliseconds() + 15000;
+            deadline = milliseconds() + SHUTDOWN_TIMEOUT_MS;
     }
     fputs("UML shutdown timed out.\n", stderr);
     terminate(guest);
     terminate(router);
     terminate(graphics);
-    return 1;
+    return EXIT_SHUTDOWN_TIMEOUT;
 }

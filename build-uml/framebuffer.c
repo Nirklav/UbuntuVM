@@ -1,4 +1,4 @@
-#include "../build-qemu/uml-display-protocol.h"
+#include "android-services/uml-display-protocol.h"
 
 #include <android/hardware_buffer.h>
 #include <android/native_window_jni.h>
