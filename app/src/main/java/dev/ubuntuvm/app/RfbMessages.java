@@ -31,12 +31,12 @@ final class RfbMessages {
     static void configureEncodings(DataOutputStream output, boolean inputOnly) throws IOException {
         output.writeByte(2);
         output.writeByte(0);
-        output.writeShort(inputOnly ? 1 : 4);
+        output.writeShort(inputOnly ? 2 : 4);
         if (!inputOnly) {
             output.writeInt(RAW);
             output.writeInt(CURSOR);
-            output.writeInt(DESKTOP_SIZE);
         }
+        output.writeInt(DESKTOP_SIZE);
         output.writeInt(EXTENDED_CLIPBOARD);
     }
 

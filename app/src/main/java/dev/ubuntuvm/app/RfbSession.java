@@ -50,7 +50,7 @@ final class RfbSession implements AutoCloseable {
 
     record Cursor(Bitmap bitmap, int hotspotX, int hotspotY) {}
 
-    private record DesktopInfo(int width, int height, boolean inputOnly) {}
+    record DesktopInfo(int width, int height, boolean inputOnly) {}
 
     enum DesktopChannel { INPUT, FRAMEBUFFER }
 
@@ -148,7 +148,7 @@ final class RfbSession implements AutoCloseable {
 
     private void readClipboardMessages(DataInputStream input) {
         try {
-            while (!closed) readServerMessage(input, input.readUnsignedByte());
+            while (!closed) readServerMessage(input, input.readUnsignedByte(), clipboard);
         } catch (IOException error) {
             if (!closed) {
                 Log.w("UbuntuVM", "Desktop input connection failed.", error);
@@ -198,7 +198,7 @@ final class RfbSession implements AutoCloseable {
         }
     }
 
-    private static DesktopInfo handshake(DataInputStream input, DataOutputStream stream) throws IOException {
+    static DesktopInfo handshake(DataInputStream input, DataOutputStream stream) throws IOException {
         byte[] version = new byte[VERSION.length];
         input.readFully(version);
         if (!Arrays.equals(version, VERSION)) throw new IOException("Unsupported RFB version.");
@@ -236,11 +236,9 @@ final class RfbSession implements AutoCloseable {
             throws IOException {
         int type;
         while ((type = input.readUnsignedByte()) != 0) {
-            readServerMessage(input, type);
+            readServerMessage(input, type, clipboard);
         }
-        input.readUnsignedByte();
-        int count = input.readUnsignedShort();
-        if (count > 4096) throw new IOException("Too many RFB rectangles.");
+        int count = readUpdateRectangleCount(input);
         boolean updated = false;
         boolean cursorUpdated = false;
         Cursor cursor = null;
@@ -282,12 +280,35 @@ final class RfbSession implements AutoCloseable {
         return updated;
     }
 
-    private void readServerMessage(DataInputStream input, int type) throws IOException {
+    static void readServerMessage(DataInputStream input, int type, RfbClipboard clipboard)
+            throws IOException {
         switch (type) {
+            case 0 -> readInputUpdate(input);
             case 2 -> { } // Bell.
             case 3 -> clipboard.read(input);
             default -> throw new IOException("Unsupported RFB server message.");
         }
+    }
+
+    private static void readInputUpdate(DataInputStream input) throws IOException {
+        int count = readUpdateRectangleCount(input);
+        for (int rectangle = 0; rectangle < count; rectangle++) {
+            input.readInt(); // DesktopSize ignores the x and y coordinates.
+            int width = input.readUnsignedShort();
+            int height = input.readUnsignedShort();
+            if (input.readInt() != RfbMessages.DESKTOP_SIZE) {
+                throw new IOException("Unexpected rectangle on the RFB input connection.");
+            }
+            // DesktopSize has no payload. The shared framebuffer supplies the display dimensions.
+            checkDimensions(width, height);
+        }
+    }
+
+    private static int readUpdateRectangleCount(DataInputStream input) throws IOException {
+        input.readUnsignedByte();
+        int count = input.readUnsignedShort();
+        if (count > 4096) throw new IOException("Too many RFB rectangles.");
+        return count;
     }
 
     private static Cursor readCursor(DataInputStream input, int x, int y, int width, int height)
@@ -351,10 +372,6 @@ final class RfbSession implements AutoCloseable {
         return text.length() == 0 || (inputReady && inputEvents.typeText(text));
     }
 
-    RfbClipboard clipboard() {
-        return clipboard;
-    }
-
     boolean deleteText(int before, int after) {
         if (!inputReady) return false;
         return inputEvents.offer(out -> {
@@ -408,7 +425,7 @@ final class RfbSession implements AutoCloseable {
         closeSocket(framebufferSocket);
     }
 
-    private static void closeSocket(LocalSocket current) {
+    static void closeSocket(LocalSocket current) {
         if (current != null) {
             try {
                 current.shutdownInput();

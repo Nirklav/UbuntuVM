@@ -15,8 +15,13 @@ patch -d "$source" -p1 < "$script_dir/bionic-shm.patch"
 patch -d "$source" -p1 < "$script_dir/uml-graphics.patch"
 install -m644 "$script_dir/uml-virtio-gpu.inc.c" "$script_dir/uml-framebuffer.inc.c" \
     "$script_dir/uml-virgl.inc.c" "$script_dir/uml-display-protocol.h" \
+    "$script_dir/uml-window-probe.inc.c" \
     "$source/contrib/vhost-user-gpu/"
 
+set --
+if [ "${UBUNTUVM_WINDOW_PROBE:-}" = 1 ]; then
+    set -- --extra-cflags=-DUBUNTUVM_WINDOW_PROBE
+fi
 cd "$work"
 "$source/configure" \
     --cc=aarch64-linux-android30-clang --cxx=aarch64-linux-android30-clang++ \
@@ -24,7 +29,7 @@ cd "$work"
     --without-default-features --disable-system --disable-user \
     --enable-pixman --enable-vhost-user --enable-virglrenderer \
     --enable-pie --disable-tools --disable-docs \
-    --disable-debug-info --disable-install-blobs
+    --disable-debug-info --disable-install-blobs "$@"
 ninja -j 8 uml-graphics
 
 output=$artifact/arm64-v8a

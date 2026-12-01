@@ -14,7 +14,9 @@ import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.view.Gravity;
 import android.view.InputDevice;
 import android.view.KeyEvent;
@@ -37,6 +39,7 @@ import java.util.function.Consumer;
 public final class MainActivity extends Activity {
     private static final String IMMERSIVE = "immersive";
     private static final long CLIPBOARD_TIMEOUT_MS = 5000;
+    private final Handler main = new Handler(Looper.getMainLooper());
     private VmService.Connection vm;
     private VmService.Phase phase;
     private DesktopView desktop;
@@ -46,9 +49,10 @@ public final class MainActivity extends Activity {
     private ImageButton controls;
     private PopupMenu menu;
     private AlertDialog shutdownDialog;
-    private Runnable clipboardTimeout;
-    private boolean sendClipboardOnFocus;
+    private ClipboardRequest clipboardRequest;
+    private Boolean clipboardToUbuntu;
     private boolean bound;
+    private boolean resumed;
     private boolean immersive = true;
 
     private final Consumer<VmService.State> stateObserver = this::showState;
@@ -149,6 +153,20 @@ public final class MainActivity extends Activity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        resumed = true;
+        transferClipboardIfFocused();
+    }
+
+    @Override
+    protected void onPause() {
+        resumed = false;
+        clearClipboardTransfer();
+        super.onPause();
+    }
+
+    @Override
     protected void onStop() {
         if (shutdownDialog != null) shutdownDialog.dismiss();
         clearVmConnection();
@@ -176,7 +194,7 @@ public final class MainActivity extends Activity {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) {
             updateSystemBars();
-            sendClipboardIfFocused();
+            transferClipboardIfFocused();
         }
     }
 
@@ -199,8 +217,7 @@ public final class MainActivity extends Activity {
         controls.setVisibility(active ? View.VISIBLE : View.GONE);
         updateSystemBars();
         if (phase != VmService.Phase.READY) {
-            sendClipboardOnFocus = false;
-            clearClipboardTimeout();
+            clearClipboardTransfer();
             desktop.disconnect();
         }
         if (state == null) {
@@ -239,14 +256,14 @@ public final class MainActivity extends Activity {
 
     private void openDesktop() {
         if (vm == null || phase != VmService.Phase.READY) return;
-        clearClipboardTimeout();
+        clearClipboardTransfer();
         desktop.disconnect();
         showStatus(getText(R.string.vm_connecting_desktop), 0, null);
         desktop.connect(vm.desktopConnector(), () -> {
             statePanel.setVisibility(View.GONE);
             focusDesktop();
         }, () -> {
-            clearClipboardTimeout();
+            clearClipboardTransfer();
             showStatus(getText(R.string.vm_desktop_unavailable), R.string.vm_reconnect, this::openDesktop);
         });
     }
@@ -261,8 +278,8 @@ public final class MainActivity extends Activity {
                 boolean keyboardVisible = insets != null && insets.isVisible(WindowInsets.Type.ime());
                 addAction(items, keyboardVisible ? R.string.vm_hide_keyboard : R.string.vm_show_keyboard,
                         () -> desktop.post(() -> setKeyboardVisible(!keyboardVisible)));
-                addAction(items, R.string.vm_clipboard_send, () -> sendClipboardOnFocus = true);
-                addAction(items, R.string.vm_clipboard_receive, () -> transferClipboard(false));
+                addAction(items, R.string.vm_clipboard_send, () -> clipboardToUbuntu = true);
+                addAction(items, R.string.vm_clipboard_receive, () -> clipboardToUbuntu = false);
             }
             if (!isInMultiWindowMode()) {
                 addAction(items, immersive ? R.string.vm_show_bars : R.string.vm_hide_bars, () -> {
@@ -283,32 +300,43 @@ public final class MainActivity extends Activity {
         popup.setOnDismissListener(dismissed -> {
             menu = null;
             focusDesktop();
-            sendClipboardIfFocused();
+            transferClipboardIfFocused();
         });
         menu = popup;
         popup.show();
     }
 
-    private void sendClipboardIfFocused() {
-        if (sendClipboardOnFocus && hasWindowFocus() && menu == null) {
-            sendClipboardOnFocus = false;
-            transferClipboard(true);
+    private boolean canAccessClipboard() {
+        return resumed && hasWindowFocus() && vm != null && phase == VmService.Phase.READY
+                && menu == null && shutdownDialog == null;
+    }
+
+    private void transferClipboardIfFocused() {
+        if (!canAccessClipboard()) return;
+        ClipboardRequest request = clipboardRequest;
+        if (request != null && request.received) {
+            clearClipboardRequest();
+            if (request.clipboard.available()) receiveClipboard(request.text);
+            else showClipboardStatus(R.string.vm_clipboard_unavailable);
         }
+        Boolean direction = clipboardToUbuntu;
+        clipboardToUbuntu = null;
+        if (direction != null) transferClipboard(direction);
     }
 
     private void transferClipboard(boolean toUbuntu) {
-        if (clipboardTimeout != null) return;
-        RfbClipboard clipboard = desktop.clipboard();
+        if (clipboardRequest != null) return;
+        RfbClipboard clipboard = vm.clipboard();
         if (clipboard == null || !clipboard.available()) {
             showClipboardStatus(R.string.vm_clipboard_unavailable);
             return;
         }
-        ClipboardManager manager = getSystemService(ClipboardManager.class);
-        if (toUbuntu) sendClipboard(clipboard, manager);
-        else requestClipboard(clipboard, manager);
+        if (toUbuntu) sendClipboard(clipboard);
+        else requestClipboard(clipboard);
     }
 
-    private void sendClipboard(RfbClipboard clipboard, ClipboardManager manager) {
+    private void sendClipboard(RfbClipboard clipboard) {
+        ClipboardManager manager = getSystemService(ClipboardManager.class);
         ClipData clip = manager.getPrimaryClip();
         CharSequence text = clip == null || clip.getItemCount() == 0 ? null : clip.getItemAt(0).getText();
         if (text == null || text.length() == 0) {
@@ -323,38 +351,65 @@ public final class MainActivity extends Activity {
         showClipboardStatus(clipboard.send(encoded) ? R.string.vm_clipboard_sent : R.string.vm_clipboard_unavailable);
     }
 
-    private void requestClipboard(RfbClipboard clipboard, ClipboardManager manager) {
-        Runnable timeout = () -> {
-            clipboardTimeout = null;
-            clipboard.cancelRequest();
-            showClipboardStatus(R.string.vm_clipboard_timed_out);
-        };
-        boolean started = clipboard.request(text -> desktop.post(() -> {
-            if (!finishClipboardTransfer(timeout)) return;
-            if (text == null || text.length() == 0) {
-                showClipboardStatus(R.string.vm_clipboard_ubuntu_empty);
-            } else {
-                manager.setPrimaryClip(ClipData.newPlainText(getText(R.string.vm_desktop), text));
-                if (Build.VERSION.SDK_INT < 33) showClipboardStatus(R.string.vm_clipboard_received);
-            }
-        }));
-        if (started) {
-            clipboardTimeout = timeout;
-            desktop.postDelayed(timeout, CLIPBOARD_TIMEOUT_MS);
+    private void requestClipboard(RfbClipboard clipboard) {
+        ClipboardRequest request = new ClipboardRequest(clipboard);
+        if (clipboard.request(request)) {
+            clipboardRequest = request;
+            main.postDelayed(request, request, CLIPBOARD_TIMEOUT_MS);
         } else {
             showClipboardStatus(R.string.vm_clipboard_unavailable);
         }
     }
 
-    private boolean finishClipboardTransfer(Runnable timeout) {
-        if (clipboardTimeout != timeout) return false;
-        clearClipboardTimeout();
-        return true;
+    private void receiveClipboard(String text) {
+        if (text == null || text.isEmpty()) {
+            showClipboardStatus(R.string.vm_clipboard_ubuntu_empty);
+            return;
+        }
+        getSystemService(ClipboardManager.class)
+                .setPrimaryClip(ClipData.newPlainText(getText(R.string.vm_desktop), text));
+        if (Build.VERSION.SDK_INT < 33) showClipboardStatus(R.string.vm_clipboard_received);
     }
 
-    private void clearClipboardTimeout() {
-        if (clipboardTimeout != null) desktop.removeCallbacks(clipboardTimeout);
-        clipboardTimeout = null;
+    private void clearClipboardTransfer() {
+        clipboardToUbuntu = null;
+        clearClipboardRequest();
+    }
+
+    private void clearClipboardRequest() {
+        ClipboardRequest request = clipboardRequest;
+        if (request == null) return;
+        clipboardRequest = null;
+        request.clipboard.cancelRequest(request);
+        main.removeCallbacksAndMessages(request);
+    }
+
+    private final class ClipboardRequest implements Consumer<String>, Runnable {
+        private final RfbClipboard clipboard;
+        private boolean received;
+        private String text;
+
+        ClipboardRequest(RfbClipboard clipboard) {
+            this.clipboard = clipboard;
+        }
+
+        @Override
+        public void accept(String result) {
+            main.postDelayed(() -> {
+                if (clipboardRequest != this) return;
+                main.removeCallbacks(this, this);
+                received = true;
+                text = result;
+                transferClipboardIfFocused();
+            }, this, 0);
+        }
+
+        @Override
+        public void run() {
+            if (clipboardRequest != this) return;
+            clearClipboardRequest();
+            if (canAccessClipboard()) showClipboardStatus(R.string.vm_clipboard_timed_out);
+        }
     }
 
     private void showClipboardStatus(int message) {
@@ -373,6 +428,7 @@ public final class MainActivity extends Activity {
         shutdownDialog.setOnDismissListener(dialog -> {
             shutdownDialog = null;
             focusDesktop();
+            transferClipboardIfFocused();
         });
         shutdownDialog.show();
     }

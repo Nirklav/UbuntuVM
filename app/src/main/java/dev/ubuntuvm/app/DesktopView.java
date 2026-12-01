@@ -126,10 +126,6 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
         invalidate();
     }
 
-    RfbClipboard clipboard() {
-        return session == null ? null : session.clipboard();
-    }
-
     @Override
     protected void dispatchDraw(Canvas canvas) {
         boolean firstDraw = image.isEmpty();

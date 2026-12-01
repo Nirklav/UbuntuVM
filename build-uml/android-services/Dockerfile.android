@@ -26,7 +26,8 @@ RUN curl -fsSL --retry 3 https://download.qemu.org/qemu-11.1.3.tar.xz -o /tmp/qe
     && rm /tmp/qemu.tar.xz
 
 FROM qemu-source AS uml-services
-COPY build-android-uml-services.sh bionic-shm.patch uml-graphics.patch uml-virtio-gpu.inc.c uml-framebuffer.inc.c uml-virgl.inc.c uml-display-protocol.h uml-network.c launcher.c /opt/
+COPY build-android-uml-services.sh bionic-shm.patch uml-graphics.patch uml-virtio-gpu.inc.c uml-framebuffer.inc.c uml-virgl.inc.c uml-display-protocol.h uml-window-probe.inc.c uml-network.c launcher.c /opt/
+ARG UBUNTUVM_WINDOW_PROBE=0
 RUN sh /opt/build-android-uml-services.sh
 
 FROM scratch AS artifact

@@ -98,14 +98,16 @@ final class MediaCodecBridge implements AutoCloseable {
             int width = input.readInt();
             int height = input.readInt();
             int configSize = input.readInt();
+            byte[] av1Config = null;
             if (mimeType != null && validSize(width, height) && configSize >= 0 && configSize <= MAX_CONFIG) {
                 byte[] config = new byte[configSize];
                 input.readFully(config);
                 decoder = openDecoder(mimeType, width, height, config);
+                if (mimeType.equals(MediaFormat.MIMETYPE_VIDEO_AV1)) av1Config = config;
             }
             output.writeInt(decoder == null ? UNAVAILABLE : OK);
             output.flush();
-            if (decoder != null) new Decoder(decoder, input, output).run();
+            if (decoder != null) new Decoder(decoder, input, output, av1Config).run();
         } catch (EOFException ignored) {
         } catch (IOException | RuntimeException error) {
             synchronized (this) {
@@ -125,10 +127,14 @@ final class MediaCodecBridge implements AutoCloseable {
     }
 
     private static MediaCodec openDecoder(String mime, int width, int height, byte[] config) {
+        boolean av1 = mime.equals(MediaFormat.MIMETYPE_VIDEO_AV1);
+        // Older guests always send empty AV1 config. Reject before acknowledging the session.
+        if (av1 && !validAv1Config(config)) return null;
         MediaFormat format = MediaFormat.createVideoFormat(mime, width, height);
         format.setInteger(MediaFormat.KEY_COLOR_FORMAT,
                 MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible);
         if (mime.equals(MediaFormat.MIMETYPE_VIDEO_AVC)) setAvcConfig(format, config);
+        if (av1) format.setByteBuffer("csd-0", ByteBuffer.wrap(config));
         for (MediaCodecInfo info : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
             if (info.isEncoder() || !info.isHardwareAccelerated() || info.isAlias()) continue;
             MediaCodec codec = null;
@@ -144,6 +150,29 @@ final class MediaCodecBridge implements AutoCloseable {
             }
         }
         return null;
+    }
+
+    private static boolean validAv1Config(byte[] config) {
+        // av1C version 1, Main profile, 8-bit 4:2:0.
+        if (config.length < 4 || config[0] != (byte) 0x81 ||
+                (config[1] & 0xe0) != 0 || (config[2] & 0x7c) != 0x0c) return false;
+
+        // configOBUs is optional. Each OBU must have a size field and fit in the record.
+        for (int offset = 4; offset < config.length;) {
+            int header = config[offset++] & 0xff;
+            if ((header & 0x83) != 0x02) return false;
+            if ((header & 0x04) != 0) offset++;
+            long size = 0;
+            for (int shift = 0;; shift += 7) {
+                if (offset >= config.length || shift == 56) return false;
+                int value = config[offset++] & 0xff;
+                size |= (long) (value & 0x7f) << shift;
+                if ((value & 0x80) == 0) break;
+            }
+            if (size > config.length - offset) return false;
+            offset += (int) size;
+        }
+        return true;
     }
 
     private static void setAvcConfig(MediaFormat format, byte[] config) {
@@ -195,12 +224,15 @@ final class MediaCodecBridge implements AutoCloseable {
         private final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
         private final byte[] row = new byte[4096];
         private final byte[] chunk = new byte[65536];
+        private byte[] av1Config;
+        private boolean resendAv1Config;
         private boolean ended;
 
-        Decoder(MediaCodec codec, DataInputStream input, DataOutputStream output) {
+        Decoder(MediaCodec codec, DataInputStream input, DataOutputStream output, byte[] av1Config) {
             this.codec = codec;
             this.input = input;
             this.output = output;
+            this.av1Config = av1Config;
         }
 
         void run() throws IOException {
@@ -210,6 +242,7 @@ final class MediaCodecBridge implements AutoCloseable {
                     case RECEIVE -> receive(input.readInt() != 0);
                     case FLUSH -> {
                         codec.flush();
+                        resendAv1Config = av1Config != null;
                         ended = false;
                         output.writeInt(OK);
                     }
@@ -226,7 +259,7 @@ final class MediaCodecBridge implements AutoCloseable {
             if (size < 0 || size > MAX_PACKET || endOfStream != (size == 0)) {
                 throw new IOException("Invalid MediaCodec input size");
             }
-            int index = codec.dequeueInputBuffer(0);
+            int index = dequeuePacketBuffer();
             ByteBuffer buffer = index < 0 ? null : codec.getInputBuffer(index);
             if (index >= 0 && (buffer == null || size > buffer.remaining())) {
                 throw new IOException("MediaCodec input too large");
@@ -246,6 +279,19 @@ final class MediaCodecBridge implements AutoCloseable {
             output.writeInt(OK);
         }
 
+        private int dequeuePacketBuffer() throws IOException {
+            int index = codec.dequeueInputBuffer(0);
+            if (index < 0 || !resendAv1Config) return index;
+            ByteBuffer buffer = codec.getInputBuffer(index);
+            if (buffer == null || av1Config.length > buffer.remaining()) {
+                throw new IOException("MediaCodec AV1 config too large");
+            }
+            buffer.put(av1Config);
+            codec.queueInputBuffer(index, 0, av1Config.length, 0, MediaCodec.BUFFER_FLAG_CODEC_CONFIG);
+            resendAv1Config = false;
+            return codec.dequeueInputBuffer(0);
+        }
+
         private void receive(boolean draining) throws IOException {
             if (ended) {
                 output.writeInt(END);
@@ -254,6 +300,10 @@ final class MediaCodecBridge implements AutoCloseable {
             int index;
             do {
                 index = codec.dequeueOutputBuffer(info, draining ? 20000 : 0);
+                // A flush can discard the initial config until MediaCodec reports output.
+                if (!resendAv1Config && (index >= 0 || index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED)) {
+                    av1Config = null;
+                }
             } while (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED ||
                     index == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED);
             if (index < 0) {

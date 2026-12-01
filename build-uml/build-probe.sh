@@ -23,7 +23,9 @@ elif [ "$mode" != probe ]; then
 fi
 
 mkdir -p "$tree" "$object" "$shim" "$runtime/arm64-v8a"
-if ! git -C "$tree" rev-parse --verify HEAD >/dev/null 2>&1; then
+if ! worktree=$(git -C "$tree" rev-parse --show-toplevel 2>/dev/null) ||
+    ! test "$tree" -ef "$worktree" ||
+    ! git -C "$tree" rev-parse --verify HEAD >/dev/null 2>&1; then
     git -C "$tree" init -q
     git -C "$tree" fetch --depth 1 "$repository" "$revision"
     git -C "$tree" checkout --detach FETCH_HEAD

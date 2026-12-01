@@ -155,6 +155,7 @@ int main(int argc, char **argv)
     const SlirpConfig config = {
         .version = 6,
         .in_enabled = true,
+        .disable_host_loopback = true,
         .vnetwork = { .s_addr = inet_addr("10.0.2.0") },
         .vnetmask = { .s_addr = inet_addr("255.255.255.0") },
         .vhost = { .s_addr = inet_addr("10.0.2.2") },

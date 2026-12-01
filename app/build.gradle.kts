@@ -4,12 +4,18 @@ plugins {
 
 val includeVm = providers.gradleProperty("withVm").orNull == "true" ||
     providers.gradleProperty("withUml").orNull == "true"
-val ubuntuRuntime = rootProject.layout.buildDirectory.dir("ubuntu-runtime")
+val windowProbe = providers.gradleProperty("windowProbe").orNull == "true"
+check(!windowProbe || includeVm) { "Build the window probe with -PwithVm=true." }
+val ubuntuRuntime = rootProject.layout.buildDirectory.dir(
+    if (windowProbe) "ubuntu-runtime/window-probe" else "ubuntu-runtime",
+)
 val androidBackends = rootProject.layout.buildDirectory.dir("qemu-android")
 val umlRuntime = rootProject.layout.buildDirectory.dir("uml-desktop")
 val nativeRuntime = listOf(
     androidBackends to listOf("libubuntuvm-launcher.so"),
-    androidBackends.map { it.dir("uml") } to listOf("libuml-network.so", "libuml-graphics.so"),
+    androidBackends.map { it.dir("uml") } to listOf("libuml-network.so"),
+    androidBackends.map { it.dir(if (windowProbe) "window-probe/uml" else "uml") } to
+        listOf("libuml-graphics.so"),
     umlRuntime to listOf("libuml-kernel.so", "libuml-stub.so", "libuml-supervisor.so", "libuml-framebuffer.so"),
 )
 val stagedAssets = layout.buildDirectory.dir("generated/ubuntuAssets")
@@ -49,6 +55,10 @@ android {
         versionName = "0.1.0"
     }
 
+    if (windowProbe) {
+        buildTypes.named("debug") { applicationIdSuffix = ".windowprobe" }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -66,6 +76,12 @@ android {
         packaging.jniLibs.keepDebugSymbols += nativeRuntime.flatMap { (_, libraries) ->
             libraries.map { "**/$it" }
         }
+    }
+}
+
+if (windowProbe) {
+    androidComponents.beforeVariants(androidComponents.selector().withBuildType("release")) {
+        it.enable = false
     }
 }
 

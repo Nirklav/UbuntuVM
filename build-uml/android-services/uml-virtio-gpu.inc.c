@@ -8,6 +8,9 @@
 static UmlFramebuffer *uml_gpu_framebuffer(VuGpu *gpu);
 
 #include "uml-virgl.inc.c"
+#if defined(__ANDROID__) && defined(UBUNTUVM_WINDOW_PROBE)
+#include "uml-window-probe.inc.c"
+#endif
 
 typedef struct {
     VuGpu gpu;
@@ -113,8 +116,14 @@ int main(int argc, char **argv)
     guint framebuffer_watch = g_unix_fd_add(framebuffer_fd, G_IO_IN, uml_fb_accept,
                                             &device.framebuffer);
     g_unix_fd_add(control_fd, G_IO_IN | G_IO_ERR | G_IO_HUP, uml_gpu_accept, &device);
+#if defined(__ANDROID__) && defined(UBUNTUVM_WINDOW_PROBE)
+    guint window_probe = g_timeout_add(250, uml_probe_window_request, gpu);
+#endif
     g_main_loop_run(device.loop);
 
+#if defined(__ANDROID__) && defined(UBUNTUVM_WINDOW_PROBE)
+    g_source_remove(window_probe);
+#endif
     g_source_remove(framebuffer_watch);
     if (device.framebuffer.publish) g_source_remove(device.framebuffer.publish);
     uml_fb_disconnect(&device.framebuffer);

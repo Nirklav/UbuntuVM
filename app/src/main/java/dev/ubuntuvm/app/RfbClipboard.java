@@ -54,20 +54,23 @@ final class RfbClipboard {
     }
 
     synchronized boolean request(Consumer<String> receiver) {
-        if (!available() || !offer(PEEK)) return false;
+        if (!available() || this.receiver != null || !offer(PEEK)) return false;
         this.receiver = receiver;
         waitingForData = false;
         return true;
     }
 
-    synchronized void cancelRequest() {
-        receiver = null;
-        waitingForData = false;
+    synchronized void cancelRequest(Consumer<String> receiver) {
+        if (this.receiver == receiver) {
+            this.receiver = null;
+            waitingForData = false;
+        }
     }
 
     synchronized void close() {
         closed = true;
-        cancelRequest();
+        receiver = null;
+        waitingForData = false;
         localText = null;
     }
 

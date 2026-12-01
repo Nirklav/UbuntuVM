@@ -102,6 +102,12 @@ static UmlMediaCodec *uml_codec_open(AVCodecContext *avctx)
     case AV_CODEC_ID_AV1:
         if (avctx->profile > FF_PROFILE_AV1_MAIN)
             return NULL;
+        /* Android expects av1C. Leave raw OBUs and missing extradata to software. */
+        config = avctx->extradata;
+        config_size = avctx->extradata_size;
+        if (!config || config_size < 4 || config_size > UML_CODEC_CONFIG_MAX ||
+            config[0] != 0x81)
+            return NULL;
         id = 4;
         break;
     default:

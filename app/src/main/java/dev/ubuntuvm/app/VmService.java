@@ -51,10 +51,16 @@ public final class VmService extends Service {
         final CompletableFuture<String> stopFinished = new CompletableFuture<>();
         volatile boolean stopping;
         volatile String console = "";
+        RfbClipboardConnection clipboard;
         String stopReason = "";
 
         Run(UmlEngine engine) {
             this.engine = engine;
+        }
+
+        void closeClipboard() {
+            if (clipboard != null) clipboard.close();
+            clipboard = null;
         }
     }
 
@@ -71,20 +77,39 @@ public final class VmService extends Service {
 
         RfbSession.Connector desktopConnector() {
             Run run = active;
-            return channel -> {
-                if (run == null || active != run || run.stopping) {
-                    throw new IOException("Ubuntu is no longer running.");
-                }
-                LocalSocket socket = run.engine.connectDesktop(channel);
-                if (active == run && !run.stopping) return socket;
-                socket.close();
-                throw new IOException("Ubuntu stopped while connecting to the desktop.");
-            };
+            if (run != null && state.phase() == Phase.READY) openClipboard(run);
+            return connectorFor(run);
+        }
+
+        RfbClipboard clipboard() {
+            Run run = active;
+            return run != null && state.phase() == Phase.READY ? openClipboard(run) : null;
         }
 
         void stopGuest() {
             if (active != null) requestStop(active, "");
         }
+    }
+
+    private RfbSession.Connector connectorFor(Run run) {
+        return channel -> {
+            if (run == null || active != run || run.stopping) {
+                throw new IOException("Ubuntu is no longer running.");
+            }
+            LocalSocket socket = run.engine.connectDesktop(channel);
+            if (active == run && !run.stopping) return socket;
+            socket.close();
+            throw new IOException("Ubuntu stopped while connecting to the desktop.");
+        };
+    }
+
+    private RfbClipboard openClipboard(Run run) {
+        // Keep one connection per guest across Activity stops and recreation.
+        if (run.clipboard == null || run.clipboard.isClosed()) {
+            run.clipboard = new RfbClipboardConnection();
+            run.clipboard.start(connectorFor(run));
+        }
+        return run.clipboard.clipboard();
     }
 
     @Override
@@ -117,6 +142,7 @@ public final class VmService extends Service {
         observers.clear();
         Run run = active;
         if (run != null) {
+            run.closeClipboard();
             run.startup.cancel();
             if (!run.stopping) run.process.thenAccept(Process::destroy);
         }
@@ -153,6 +179,7 @@ public final class VmService extends Service {
                             if (active == run && !run.stopping) {
                                 getSystemService(NotificationManager.class)
                                         .notify(NOTIFICATION, notification(R.string.vm_notification_running));
+                                openClipboard(run);
                                 publish(Phase.READY, "");
                             }
                         });
@@ -200,6 +227,7 @@ public final class VmService extends Service {
 
     private void complete(Run run, String detail) {
         if (active != run) return;
+        run.closeClipboard();
         active = null;
         stopForeground(STOP_FOREGROUND_REMOVE);
         stopSelf();
@@ -209,6 +237,7 @@ public final class VmService extends Service {
     private void requestStop(Run run, String reason) {
         if (run.stopping) return;
         run.stopping = true;
+        run.closeClipboard();
         run.startup.cancel();
         run.stopReason = reason;
         publish(Phase.STOPPING, "");
