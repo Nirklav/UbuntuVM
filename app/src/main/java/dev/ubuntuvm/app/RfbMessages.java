@@ -12,6 +12,7 @@ final class RfbMessages {
     static final int RAW = 0;
     static final int CURSOR = -239;
     static final int DESKTOP_SIZE = -223;
+    static final int EXTENDED_DESKTOP_SIZE = -308;
     private static final int EXTENDED_CLIPBOARD = 0xc0a1e5ce;
     static final int BACKSPACE = 0xff08;
     static final int TAB = 0xff09;
@@ -20,15 +21,20 @@ final class RfbMessages {
 
     private RfbMessages() {}
 
-    static void configureFramebuffer(DataOutputStream output) throws IOException {
+    static void configureFramebuffer(DataOutputStream output, boolean resizeWindow) throws IOException {
         output.write(new byte[] {
                 0, 0, 0, 0, 32, 24, 0, 1, 0, (byte) 255, 0, (byte) 255, 0, (byte) 255,
                 16, 8, 0, 0, 0, 0
         });
-        configureEncodings(output, false);
+        configureEncodings(output, false, resizeWindow);
     }
 
     static void configureEncodings(DataOutputStream output, boolean inputOnly) throws IOException {
+        configureEncodings(output, inputOnly, false);
+    }
+
+    private static void configureEncodings(DataOutputStream output, boolean inputOnly, boolean resizeWindow)
+            throws IOException {
         output.writeByte(2);
         output.writeByte(0);
         output.writeShort(inputOnly ? 2 : 4);
@@ -36,8 +42,23 @@ final class RfbMessages {
             output.writeInt(RAW);
             output.writeInt(CURSOR);
         }
-        output.writeInt(DESKTOP_SIZE);
+        output.writeInt(resizeWindow ? EXTENDED_DESKTOP_SIZE : DESKTOP_SIZE);
         output.writeInt(EXTENDED_CLIPBOARD);
+    }
+
+    static void resizeDesktop(DataOutputStream output, int width, int height, int id, int flags)
+            throws IOException {
+        output.writeByte(251);
+        output.writeByte(0);
+        output.writeShort(width);
+        output.writeShort(height);
+        output.writeByte(1);
+        output.writeByte(0);
+        output.writeInt(id);
+        output.writeInt(0); // The single screen starts at (0, 0).
+        output.writeShort(width);
+        output.writeShort(height);
+        output.writeInt(flags);
     }
 
     static void requestUpdate(DataOutputStream output, int width, int height, boolean incremental)

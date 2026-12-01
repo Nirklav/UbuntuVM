@@ -142,6 +142,19 @@ static int run_network(Network *network, Slirp *slirp)
     return 1;
 }
 
+static int forward_port(Slirp *slirp, const char *path, struct in_addr address, uint16_t port)
+{
+    struct sockaddr_un local = { .sun_family = AF_UNIX };
+    snprintf(local.sun_path, sizeof(local.sun_path), "%s", path);
+    const struct sockaddr_in guest = {
+        .sin_family = AF_INET,
+        .sin_port = htons(port),
+        .sin_addr = address,
+    };
+    return slirp_add_hostxfwd(slirp, (const struct sockaddr *)&local, sizeof(local),
+                             (const struct sockaddr *)&guest, sizeof(guest), 0);
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2) {
@@ -177,15 +190,11 @@ int main(int argc, char **argv)
         fputs("Cannot initialize UML network.\n", stderr);
         return 1;
     }
-    const struct sockaddr_un local = { .sun_family = AF_UNIX, .sun_path = "desktop.sock" };
-    const struct sockaddr_in guest = {
-        .sin_family = AF_INET,
-        .sin_port = htons(5900),
-        .sin_addr = config.vdhcp_start,
-    };
     int result = 1;
-    if (slirp_add_hostxfwd(slirp, (const struct sockaddr *)&local, sizeof(local),
-                           (const struct sockaddr *)&guest, sizeof(guest), 0) == 0) {
+    if (forward_port(slirp, "desktop.sock", config.vdhcp_start, 5900) == 0) {
+        if (forward_port(slirp, "apps.sock", config.vdhcp_start, 5901) != 0) {
+            fputs("Cannot open the UML application window socket.\n", stderr);
+        }
         result = run_network(&network, slirp);
     } else {
         fputs("Cannot open the UML desktop input socket.\n", stderr);

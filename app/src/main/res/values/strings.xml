@@ -25,6 +25,15 @@
     <string name="vm_connecting_desktop">Connecting to the desktop…</string>
     <string name="vm_desktop_unavailable">Couldn’t display the Ubuntu desktop.</string>
     <string name="vm_reconnect">Reconnect desktop</string>
+    <string name="vm_guest_apps">Open Ubuntu app in a window</string>
+    <string name="vm_guest_apps_loading">Loading installed Ubuntu apps…</string>
+    <string name="vm_guest_apps_empty">Ubuntu has no apps to show here.</string>
+    <string name="vm_guest_apps_unavailable">Couldn’t load Ubuntu apps. See the UbuntuVM README for how to enable app windows on an existing Ubuntu disk.</string>
+    <string name="vm_guest_app_starting">Opening Ubuntu app…</string>
+    <string name="vm_guest_app_failed">Ubuntu didn’t open this app.</string>
+    <string name="vm_guest_app_controls">Ubuntu app controls</string>
+    <string name="vm_guest_app_close">Close window</string>
+    <string name="vm_guest_app_quit">Quit Ubuntu app</string>
     <string name="vm_show_keyboard">Show keyboard</string>
     <string name="vm_hide_keyboard">Hide keyboard</string>
     <string name="vm_clipboard_send">Send clipboard to Ubuntu</string>

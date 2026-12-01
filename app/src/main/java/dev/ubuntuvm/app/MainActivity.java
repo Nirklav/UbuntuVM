@@ -17,6 +17,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.util.Log;
 import android.view.Gravity;
 import android.view.InputDevice;
 import android.view.KeyEvent;
@@ -34,6 +35,8 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.IOException;
+import java.util.List;
 import java.util.function.Consumer;
 
 public final class MainActivity extends Activity {
@@ -49,6 +52,7 @@ public final class MainActivity extends Activity {
     private ImageButton controls;
     private PopupMenu menu;
     private AlertDialog shutdownDialog;
+    private AlertDialog guestAppPicker;
     private ClipboardRequest clipboardRequest;
     private Boolean clipboardToUbuntu;
     private boolean bound;
@@ -169,6 +173,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStop() {
         if (shutdownDialog != null) shutdownDialog.dismiss();
+        if (guestAppPicker != null) guestAppPicker.dismiss();
         clearVmConnection();
         if (bound) unbindService(connection);
         bound = false;
@@ -217,6 +222,7 @@ public final class MainActivity extends Activity {
         controls.setVisibility(active ? View.VISIBLE : View.GONE);
         updateSystemBars();
         if (phase != VmService.Phase.READY) {
+            if (guestAppPicker != null) guestAppPicker.dismiss();
             clearClipboardTransfer();
             desktop.disconnect();
         }
@@ -273,6 +279,7 @@ public final class MainActivity extends Activity {
         PopupMenu popup = new PopupMenu(this, controls, Gravity.END);
         Menu items = popup.getMenu();
         if (phase == VmService.Phase.READY) {
+            addAction(items, R.string.vm_guest_apps, this::showGuestApps);
             if (statePanel.getVisibility() == View.GONE) {
                 WindowInsets insets = desktop.getRootWindowInsets();
                 boolean keyboardVisible = insets != null && insets.isVisible(WindowInsets.Type.ime());
@@ -304,6 +311,50 @@ public final class MainActivity extends Activity {
         });
         menu = popup;
         popup.show();
+    }
+
+    private void showGuestApps() {
+        GuestApps apps = vm == null ? null : vm.applications();
+        if (guestAppPicker != null || apps == null) return;
+        AlertDialog loading = new AlertDialog.Builder(this)
+                .setTitle(R.string.vm_guest_apps)
+                .setMessage(R.string.vm_guest_apps_loading)
+                .setNegativeButton(R.string.cancel, null)
+                .create();
+        showGuestAppPicker(loading);
+        new Thread(() -> {
+            try {
+                List<GuestApps.Application> installed = apps.list();
+                main.post(() -> {
+                    if (guestAppPicker != loading) return;
+                    loading.dismiss();
+                    AlertDialog.Builder picker = new AlertDialog.Builder(this)
+                            .setTitle(R.string.vm_guest_apps)
+                            .setNegativeButton(R.string.cancel, null);
+                    if (installed.isEmpty()) {
+                        picker.setMessage(R.string.vm_guest_apps_empty);
+                    } else {
+                        CharSequence[] names = installed.stream().map(GuestApps.Application::name)
+                                .toArray(CharSequence[]::new);
+                        picker.setItems(names, (dialog, index) -> GuestAppActivity.open(this, installed.get(index)));
+                    }
+                    showGuestAppPicker(picker.create());
+                });
+            } catch (IOException error) {
+                Log.w("UbuntuVM", "Cannot list Ubuntu apps.", error);
+                main.post(() -> {
+                    if (guestAppPicker == loading) loading.setMessage(getText(R.string.vm_guest_apps_unavailable));
+                });
+            }
+        }, "Ubuntu application list").start();
+    }
+
+    private void showGuestAppPicker(AlertDialog picker) {
+        guestAppPicker = picker;
+        picker.setOnDismissListener(dialog -> {
+            if (guestAppPicker == picker) guestAppPicker = null;
+        });
+        picker.show();
     }
 
     private boolean canAccessClipboard() {

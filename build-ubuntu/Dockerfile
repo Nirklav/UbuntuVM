@@ -13,7 +13,7 @@ RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         ca-certificates dbus-x11 dbus-user-session iproute2 libpam-systemd sudo systemd systemd-sysv udev \
         fonts-dejavu-core fonts-ubuntu util-linux \
-        x11-utils xauth xserver-xorg-core libgl1-mesa-dri libegl-mesa0 \
+        x11-utils xauth xserver-xorg-core libgl1-mesa-dri libegl-mesa0 openbox wmctrl python3-gi \
         ubuntu-session ubuntu-settings ubuntu-wallpapers yaru-theme-gtk yaru-theme-icon \
         gnome-shell-extension-appindicator gnome-shell-extension-desktop-icons-ng \
         gnome-shell-extension-ubuntu-dock gnome-shell-extension-ubuntu-tiling-assistant \
@@ -39,7 +39,7 @@ RUN if ! id ubuntu >/dev/null 2>&1; then useradd --uid 1000 --create-home ubuntu
     && chmod 0755 /usr/local/libexec/ubuntuvm/*.sh \
     && chmod 0755 /usr/local/bin/firefox \
     && chmod 0644 /etc/systemd/system/ubuntuvm-*.service \
-    && systemctl --root=/ enable ubuntuvm-network.service ubuntuvm-desktop.service
+    && systemctl --root=/ enable ubuntuvm-network.service ubuntuvm-desktop.service ubuntuvm-app-windows.service
 
 FROM --platform=$BUILDPLATFORM ubuntu:24.04 AS pack
 RUN apt-get update \

@@ -1,0 +1,16 @@
+[Unit]
+Description=UbuntuVM application windows
+Requires=ubuntuvm-network.service
+After=ubuntuvm-network.service systemd-user-sessions.service
+ConditionKernelCommandLine=ubuntuvm.display=virtio-gpu
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu
+Environment=XDG_CURRENT_DESKTOP=ubuntu:GNOME
+ExecStart=/usr/bin/python3 /usr/local/libexec/ubuntuvm/app-windows.py
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

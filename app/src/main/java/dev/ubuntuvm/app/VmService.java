@@ -86,6 +86,12 @@ public final class VmService extends Service {
             return run != null && state.phase() == Phase.READY ? openClipboard(run) : null;
         }
 
+        GuestApps applications() {
+            Run run = active;
+            return run != null && state.phase() == Phase.READY && !run.stopping
+                    ? run.engine.applications() : null;
+        }
+
         void stopGuest() {
             if (active != null) requestStop(active, "");
         }

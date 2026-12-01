@@ -31,6 +31,7 @@ final class RfbSession implements AutoCloseable {
     private final Consumer<Cursor> cursorChanged;
     private final SharedFramebufferView sharedDisplay;
     private final Consumer<SharedFramebufferView.Mode> sharedMode;
+    private final boolean resizeWindow;
     private volatile LocalSocket socket;
     private volatile LocalSocket framebufferSocket;
     private volatile boolean inputReady;
@@ -38,19 +39,30 @@ final class RfbSession implements AutoCloseable {
     private Bitmap pixels;
     private int width, height;
     private Runnable firstFrame;
+    private Size requestedSize;
+    private Size sentSize;
+    private Size serverSize;
+    private Screen resizeScreen;
+    private Size refusedSize;
 
     RfbSession(Runnable invalidate, Runnable disconnected, Consumer<Cursor> cursorChanged,
-               SharedFramebufferView sharedDisplay, Consumer<SharedFramebufferView.Mode> sharedMode) {
+               SharedFramebufferView sharedDisplay, Consumer<SharedFramebufferView.Mode> sharedMode,
+               boolean resizeWindow) {
         this.invalidate = invalidate;
         this.disconnected = disconnected;
         this.cursorChanged = cursorChanged;
         this.sharedDisplay = sharedDisplay;
         this.sharedMode = sharedMode;
+        this.resizeWindow = resizeWindow;
     }
 
     record Cursor(Bitmap bitmap, int hotspotX, int hotspotY) {}
 
     record DesktopInfo(int width, int height, boolean inputOnly) {}
+
+    record Size(int width, int height) {}
+
+    private record Screen(int id, int flags) {}
 
     enum DesktopChannel { INPUT, FRAMEBUFFER }
 
@@ -161,7 +173,7 @@ final class RfbSession implements AutoCloseable {
                             DesktopInfo desktop)
             throws IOException {
         replaceFramebuffer(desktop.width(), desktop.height());
-        RfbMessages.configureFramebuffer(stream);
+        RfbMessages.configureFramebuffer(stream, resizeWindow);
         RfbMessages.requestUpdate(stream, desktop.width(), desktop.height(), false);
         startInput(stream);
         int[] colors = new int[MAX_DIMENSION * ROWS_PER_COPY];
@@ -248,36 +260,99 @@ final class RfbSession implements AutoCloseable {
             int w = input.readUnsignedShort();
             int h = input.readUnsignedShort();
             int encoding = input.readInt();
-            if (encoding == RfbMessages.DESKTOP_SIZE) {
+            if (encoding == RfbMessages.EXTENDED_DESKTOP_SIZE && resizeWindow) {
+                if (!readScreenLayout(input, x, y, w, h)) continue;
+            } else if (encoding != RfbMessages.DESKTOP_SIZE) {
+                if (encoding == RfbMessages.CURSOR) {
+                    cursor = readCursor(input, x, y, w, h);
+                    cursorUpdated = true;
+                    continue;
+                }
+                if (encoding != RfbMessages.RAW || w == 0 || h == 0
+                        || x + w > pixels.getWidth() || y + h > pixels.getHeight()) {
+                    throw new IOException("Invalid RFB rectangle.");
+                }
+                readPixels(input, colors, wire, x, y, w, h);
+                updated = true;
+                continue;
+            }
+            if (w != pixels.getWidth() || h != pixels.getHeight()) {
                 checkDimensions(w, h);
                 replaceFramebuffer(w, h);
                 updated = false;
-                continue;
-            }
-            if (encoding == RfbMessages.CURSOR) {
-                cursor = readCursor(input, x, y, w, h);
-                cursorUpdated = true;
-                continue;
-            }
-            if (encoding != RfbMessages.RAW || w == 0 || h == 0
-                    || x + w > pixels.getWidth() || y + h > pixels.getHeight()) {
-                throw new IOException("Invalid RFB rectangle.");
-            }
-            updated = true;
-            for (int offset = 0; offset < h; offset += ROWS_PER_COPY) {
-                int rows = Math.min(ROWS_PER_COPY, h - offset);
-                int pixelCount = w * rows;
-                input.readFully(wire, 0, pixelCount * 4);
-                for (int pixel = 0; pixel < pixelCount; pixel++) {
-                    colors[pixel] = readPixel(wire, pixel * 4);
-                }
-                synchronized (pixelsLock) {
-                    pixels.setPixels(colors, 0, w, x, y + offset, w, rows);
-                }
             }
         }
         if (cursorUpdated) cursorChanged.accept(cursor);
         return updated;
+    }
+
+    private void readPixels(DataInputStream input, int[] colors, byte[] wire, int x, int y, int w, int h)
+            throws IOException {
+        for (int offset = 0; offset < h; offset += ROWS_PER_COPY) {
+            int rows = Math.min(ROWS_PER_COPY, h - offset);
+            int pixelCount = w * rows;
+            input.readFully(wire, 0, pixelCount * 4);
+            for (int pixel = 0; pixel < pixelCount; pixel++) {
+                colors[pixel] = readPixel(wire, pixel * 4);
+            }
+            synchronized (pixelsLock) {
+                pixels.setPixels(colors, 0, w, x, y + offset, w, rows);
+            }
+        }
+    }
+
+    private boolean readScreenLayout(DataInputStream input, int reason, int result, int width, int height)
+            throws IOException {
+        int screens = input.readUnsignedByte();
+        skip(input, 3);
+        Screen screen = null;
+        if (screens == 1) {
+            int id = input.readInt();
+            skip(input, 8);
+            screen = new Screen(id, input.readInt());
+        } else {
+            skip(input, screens * 16);
+        }
+        if (result == 0) checkDimensions(width, height);
+        synchronized (this) {
+            if (reason == 1) {
+                refusedSize = result == 0 ? null : sentSize;
+                sentSize = null;
+            }
+            if (result == 0) {
+                serverSize = new Size(width, height);
+                resizeScreen = screen;
+            }
+            sendResize();
+        }
+        return result == 0;
+    }
+
+    synchronized void requestSize(Size size) {
+        if (!size.equals(requestedSize)) refusedSize = null;
+        requestedSize = size;
+        sendResize();
+    }
+
+    private void sendResize() {
+        Size size = requestedSize;
+        Screen screen = resizeScreen;
+        if (screen == null || size == null || sentSize != null || size.equals(serverSize) || size.equals(refusedSize)) {
+            return;
+        }
+        if (inputEvents.offer(output -> RfbMessages.resizeDesktop(output, size.width(), size.height(),
+                screen.id(), screen.flags()))) {
+            sentSize = size;
+        }
+    }
+
+    void closeApp() {
+        if (!resizeWindow || !inputReady) return;
+        inputEvents.offer(output -> {
+            RfbMessages.key(output, 0xffe9, true); // Left Alt
+            RfbMessages.stroke(output, 0xffc1); // F4
+            RfbMessages.key(output, 0xffe9, false);
+        });
     }
 
     static void readServerMessage(DataInputStream input, int type, RfbClipboard clipboard)

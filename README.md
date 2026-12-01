@@ -66,6 +66,25 @@ sudo sh install-tigervnc.sh
 
 The Android UML services build uses the standalone `contrib/vhost-user-gpu` code from QEMU 11.1.3 for graphics and libslirp 4.9.7 for networking. It also pins Pixman 0.46.4, virglrenderer 1.3.0, and NDK r30. Android extracts the UML executables and launcher at installation.
 
+## Open an Ubuntu app in its own window
+
+Start Ubuntu, open the VM controls at the right edge, and choose **Open Ubuntu app in a window**. Tap an installed app to start it in its own Android task. UbuntuVM requests a resizable window where Android supports it, including in DeX. If One UI opens the app full screen, open **Recents**, tap the icon above its card, and choose **Open in pop-up view**.
+
+To resize a floating window in One UI, drag its outer edge. Drag the handle at the top to move it. UbuntuVM adjusts the Linux application's available space to match the Android window.
+
+Each task launches a new X11 session for that app and its dialogs. It uses TigerVNC software rendering and shares your Ubuntu files. Firefox uses a separate profile at `~/.mozilla/firefox/ubuntuvm-window`. Use **Quit Ubuntu app** from the window's controls or quit through the Linux app to give it a chance to save its work.
+
+New UbuntuVM disks include the window service. To enable it on your existing Ubuntu 24.04 disk, copy [app-windows.py](build-ubuntu/files/usr/local/libexec/ubuntuvm/app-windows.py) and [ubuntuvm-app-windows.service](build-ubuntu/files/etc/systemd/system/ubuntuvm-app-windows.service) into Ubuntu, and run the following from the directory where you saved them. Use the updated UbuntuVM APK and restart Ubuntu if you installed the service while running an earlier APK.
+
+```sh
+sudo apt update
+sudo apt install --no-install-recommends openbox wmctrl python3-gi x11-utils xauth dbus-x11
+sudo install -m 0644 app-windows.py /usr/local/libexec/ubuntuvm/app-windows.py
+sudo install -m 0644 ubuntuvm-app-windows.service /etc/systemd/system/
+sudo systemctl enable ubuntuvm-app-windows.service
+sudo systemctl restart ubuntuvm-app-windows.service
+```
+
 ## Install Firefox
 
 New UbuntuVM disks include Mozilla's signed APT repository. In the Ubuntu terminal, run these commands to install Firefox and receive updates through APT.
@@ -123,7 +142,7 @@ docker build -t ubuntuvm-host-qemu -f build-ubuntu/Dockerfile.smoke build-ubuntu
 docker run --rm --network none --mount "type=bind,source=$($PWD.Path),target=/src,readonly" ubuntuvm-host-qemu python3 /src/build-ubuntu/smoke.py /src/build/ubuntu-runtime
 ```
 
-The smoke test boots a temporary copy of the disk image, checks GNOME frames and the cursor from QEMU's virtio-gpu display, opens and closes the calendar with mouse and keyboard input, and shuts down the guest through QMP. Use `--legacy` to exercise the TigerVNC desktop path. On a Linux build host with Python 3 and `qemu-system-aarch64`, run the test directly with `python3 build-ubuntu/smoke.py build/ubuntu-runtime`.
+The smoke test boots a temporary copy of the disk image, checks GNOME frames and the cursor from QEMU's virtio-gpu display, opens and closes the calendar with mouse and keyboard input, and shuts down the guest through QMP. Use `--legacy` to exercise the TigerVNC desktop path or `--app-windows` to verify separate app displays, resize, and keyboard-driven close. On a Linux build host with Python 3 and `qemu-system-aarch64`, run the test directly with `python3 build-ubuntu/smoke.py build/ubuntu-runtime`.
 
 ## UML compatibility probe
 

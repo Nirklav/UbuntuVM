@@ -48,4 +48,4 @@ Repeat for both patterns. A valid result has a `PASS` for each pattern with the 
 
 On December 1, 2026, both patterns passed on a Galaxy SM-F971B with Adreno 840. The 320×240 window used VirGL resource `259`, stride `1280`, and DRM modifier `0` for both patterns. The desktop used scanout resources `88` and `160`. A request for the wrong pattern failed the GPU comparison.
 
-This test covers a fixed-size, covered Xorg window and a one-shot AHB copy. The separate DeX activities, repeated frame delivery, production producer fences, resizing, dialogs, input, and launcher shortcut flow require their own implementation and verification.
+This test covers a fixed-size, covered Xorg window and a one-shot AHB copy. The [separate app windows](../README.md#open-an-ubuntu-app-in-its-own-window) use TigerVNC. Using this GPU path for them requires a frame stream with production fences, plus verification of resizing, dialogs, and input.

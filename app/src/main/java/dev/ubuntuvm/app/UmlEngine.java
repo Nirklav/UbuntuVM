@@ -9,10 +9,12 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 
 final class UmlEngine implements AutoCloseable {
     private final Context context;
     private final File directory;
+    private final String appsToken = UUID.randomUUID().toString().replace("-", "");
     private Process supervisor;
     private MediaCodecBridge mediaCodec;
 
@@ -40,7 +42,7 @@ final class UmlEngine implements AutoCloseable {
         Files.createDirectories(directory.toPath());
         File disk = GuestRuntime.prepareDisk(context, startup);
         startup.throwIfCancelled();
-        for (String path : List.of("desktop.sock", "framebuffer.sock", "virtio-gpu.sock",
+        for (String path : List.of("desktop.sock", "apps.sock", "framebuffer.sock", "virtio-gpu.sock",
                 "guest/mconsole", "guest/pid")) {
             Files.deleteIfExists(directory.toPath().resolve(path));
         }
@@ -50,7 +52,7 @@ final class UmlEngine implements AutoCloseable {
                 graphics.getAbsolutePath(), kernel.getAbsolutePath(),
                 "stub_exe=" + stub.getAbsolutePath(), "mem=4096M", "ncpus=4", "ubd0=" + disk.getAbsolutePath(),
                 "root=/dev/ubda", "rw", "seccomp=auto", "con=null", "con0=null,fd:1",
-                "uml_dir=" + directory.getAbsolutePath(), "umid=guest"));
+                "uml_dir=" + directory.getAbsolutePath(), "umid=guest", "ubuntuvm.apps_token=" + appsToken));
         arguments.addAll(GuestRuntime.bootParameters(context));
         startup.throwIfCancelled();
         try {
@@ -73,6 +75,10 @@ final class UmlEngine implements AutoCloseable {
             case FRAMEBUFFER -> GuestRuntime.connect(new File(directory, "framebuffer.sock"),
                     LocalSocket.SOCKET_SEQPACKET);
         };
+    }
+
+    GuestApps applications() {
+        return new GuestApps(new File(directory, "apps.sock"), appsToken);
     }
 
     void requestShutdown() throws IOException {

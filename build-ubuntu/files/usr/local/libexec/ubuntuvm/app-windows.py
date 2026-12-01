@@ -1,0 +1,279 @@
+#!/usr/bin/python3
+import hmac
+import os
+from pathlib import Path
+import re
+import secrets
+import select
+import signal
+import socket
+import socketserver
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+from gi.repository import Gio, GLib
+
+
+ADDRESS = ("10.0.2.15", 5901)
+MAX_APPS = 512
+MAX_WINDOWS = 6
+MAX_BUFFER = 256 * 1024
+DISPLAY_NUMBERS = set(range(31, 31 + MAX_WINDOWS))
+ACTIVE_APPS = set()
+LOCK = threading.Lock()
+APP_ID = re.compile(r"[^\x00-\x20\x7f/]{1,255}\.desktop\Z")
+
+
+def installed_apps():
+    apps = [app for app in Gio.AppInfo.get_all()
+            if app.get_id() and len(app.get_id().encode("utf-8")) <= 255
+            and APP_ID.fullmatch(app.get_id()) and app.should_show()]
+    apps.sort(key=lambda app: (app.get_display_name().casefold(), app.get_id()))
+    return {app.get_id(): app for app in apps[:MAX_APPS]}
+
+
+def launch_app(app_id):
+    if app_id == "firefox.desktop":
+        # A desktop Firefox instance otherwise opens on :0 or locks the default profile.
+        profile = Path.home() / ".mozilla/firefox/ubuntuvm-window"
+        profile.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.execlp("firefox", "firefox", "--no-remote", "--profile", str(profile))
+    app = Gio.DesktopAppInfo.new(app_id)
+    if app is None:
+        raise RuntimeError(f"Could not find {app_id}")
+    # Invoke the desktop entry on this display even if the app exports a D-Bus service.
+    entry = GLib.KeyFile()
+    entry.load_from_file(app.get_filename(), GLib.KeyFileFlags.NONE)
+    entry.set_boolean("Desktop Entry", "DBusActivatable", False)
+    app = Gio.DesktopAppInfo.new_from_keyfile(entry)
+    if app is None or not app.launch([], None):
+        raise RuntimeError(f"Could not launch {app_id}")
+    # Keep the private session bus alive for D-Bus-activated programs.
+    while True:
+        signal.pause()
+
+
+class AppWindow:
+    def __init__(self, app_id, number, width, height, directory):
+        self.app_id = app_id
+        self.display = f":{number}"
+        self.geometry = f"{width}x{height}"
+        self.rfb = str(directory / "vnc")
+        self.authority = str(directory / "auth")
+        self.processes = []
+        self.windows = set()
+        self.screen_size = None
+        runtime = directory / "runtime"
+        runtime.mkdir(mode=0o700)
+        self.env = dict(os.environ, DISPLAY=self.display, XAUTHORITY=self.authority,
+                        XDG_RUNTIME_DIR=str(runtime), XDG_CURRENT_DESKTOP="Openbox",
+                        XDG_SESSION_DESKTOP="openbox", XDG_SESSION_TYPE="x11",
+                        GDK_BACKEND="x11", QT_QPA_PLATFORM="xcb", GSK_RENDERER="cairo",
+                        LIBGL_ALWAYS_SOFTWARE="1")
+        for name in ("DBUS_SESSION_BUS_ADDRESS", "WAYLAND_DISPLAY", "DESKTOP_STARTUP_ID"):
+            self.env.pop(name, None)
+
+    def start_process(self, *args):
+        process = subprocess.Popen(args, env=self.env, stdin=subprocess.DEVNULL,
+                                   start_new_session=True)
+        self.processes.append(process)
+        return process
+
+    def windows_visible(self):
+        properties = subprocess.run(["xprop", "-root", "_NET_CLIENT_LIST", "_NET_DESKTOP_GEOMETRY"],
+                                    env=self.env, capture_output=True, timeout=2, check=False)
+        windows = set(re.findall(rb"\b0x[0-9a-f]+\b", properties.stdout))
+        size = re.search(rb"_NET_DESKTOP_GEOMETRY\(CARDINAL\) = (\d+, \d+)", properties.stdout)
+        screen_size = size[1] if size else None
+        # GTK apps can restore their own size during startup. Maximize the mapped
+        # client and reapply the request if the Android window changes the X11 screen.
+        changed = windows if screen_size != self.screen_size else windows - self.windows
+        for xid in changed:
+            self.maximize_window(xid.decode("ascii"))
+        self.windows = windows
+        self.screen_size = screen_size
+        return bool(windows)
+
+    def maximize_window(self, xid):
+        kind = subprocess.run(["xprop", "-id", xid, "_OB_APP_TYPE", "WM_TRANSIENT_FOR"], env=self.env,
+                              capture_output=True, timeout=2, check=False)
+        if b'= "normal"' in kind.stdout and b"WM_TRANSIENT_FOR(WINDOW)" not in kind.stdout:
+            subprocess.run(["wmctrl", "-ir", xid, "-b", "add,maximized_vert,maximized_horz"],
+                           env=self.env, timeout=2, check=False)
+
+    def wait_until(self, client, process, condition, seconds, stage):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline and process.poll() is None:
+            # The Android client sends no bytes while the window is being created.
+            if select.select([client], [], [], 0.1)[0]:
+                raise ConnectionError("Client left during startup")
+            if condition():
+                return
+        raise RuntimeError(f"{self.app_id} did not start its {stage}")
+
+    def open(self, client, rfb):
+        subprocess.run(["xauth", "-q", "-f", self.authority, "add", self.display,
+                        "MIT-MAGIC-COOKIE-1", secrets.token_hex(16)], check=True, timeout=2)
+        server = self.start_process("Xtigervnc", self.display, "-auth", self.authority,
+                                    "-geometry", self.geometry, "-depth", "24", "-nolisten", "tcp",
+                                    "-rfbport", "-1", "-rfbunixpath", self.rfb, "-rfbunixmode", "0600",
+                                    "-SecurityTypes", "None", "-AcceptSetDesktopSize",
+                                    "-SendPrimary=0", "-SetPrimary=0")
+
+        def connect_rfb():
+            try:
+                rfb.connect(self.rfb)
+                return True
+            except (FileNotFoundError, ConnectionRefusedError):
+                return False
+
+        self.wait_until(client, server, connect_rfb, 5, "X11 display")
+        wm = self.start_process("openbox", "--config-file", "/etc/xdg/openbox/rc.xml", "--sm-disable")
+
+        def manager_ready():
+            state = subprocess.run(["xprop", "-root", "_NET_SUPPORTING_WM_CHECK"], env=self.env,
+                                   capture_output=True, timeout=2, check=False)
+            return b"# 0x" in state.stdout
+
+        self.wait_until(client, wm, manager_ready, 5, "window manager")
+        app = self.start_process("dbus-run-session", "--", sys.executable, __file__, "--launch", self.app_id)
+        self.wait_until(client, app, self.windows_visible, 25, "application window")
+
+    def relay(self, client, rfb):
+        client.setblocking(False)
+        rfb.setblocking(False)
+        outgoing = {client: bytearray(), rfb: bytearray()}
+        peer = {client: rfb, rfb: client}
+        check_at = time.monotonic() + 1
+        missing_since = None
+        while True:
+            now = time.monotonic()
+            if now >= check_at:
+                if self.windows_visible():
+                    missing_since = None
+                elif missing_since is None:
+                    missing_since = now
+                elif now - missing_since >= 2:
+                    return
+                check_at = now + 1
+            readers = [source for source in peer if len(outgoing[peer[source]]) < MAX_BUFFER]
+            writers = [target for target in peer if outgoing[target]]
+            readable, writable, _ = select.select(readers, writers, [], max(0, check_at - now))
+            for source in readable:
+                target_buffer = outgoing[peer[source]]
+                data = source.recv(min(64 * 1024, MAX_BUFFER - len(target_buffer)))
+                if not data:
+                    return
+                target_buffer.extend(data)
+            for target in writable:
+                del outgoing[target][:target.send(outgoing[target])]
+
+    def close(self):
+        for process in reversed(self.processes):
+            self.signal_group(process, signal.SIGTERM)
+        # Keep process IDs reserved until every group has been signalled.
+        if self.processes:
+            time.sleep(0.4)
+        for process in reversed(self.processes):
+            self.signal_group(process, signal.SIGKILL)
+        for process in self.processes:
+            process.wait()
+
+    @staticmethod
+    def signal_group(process, command):
+        # poll() may already have reaped a failed startup process.
+        if process.returncode is None:
+            try:
+                os.killpg(process.pid, command)
+            except ProcessLookupError:
+                pass
+
+
+class Request(socketserver.BaseRequestHandler):
+    def handle(self):
+        client = self.request
+        client.settimeout(5)
+        try:
+            with client.makefile("rb", buffering=0) as source:
+                auth = source.readline(80)
+                if not hmac.compare_digest(auth, self.server.auth):
+                    return
+                command = source.readline(512)
+            if command == b"LIST\n":
+                apps = installed_apps()
+                client.sendall(b"\x00" + struct.pack("!I", len(apps)))
+                for app_id, app in apps.items():
+                    for value in (app_id, app.get_display_name()[:256]):
+                        encoded = value.encode("utf-8")
+                        client.sendall(struct.pack("!H", len(encoded)) + encoded)
+            elif command.startswith(b"OPEN ") and command.endswith(b"\n"):
+                _, width, height, app_id = command[:-1].decode("utf-8").split(" ", 3)
+                self.open_window(int(width), int(height), app_id)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            print(f"Application window request: {error}", file=sys.stderr, flush=True)
+
+    def open_window(self, width, height, app_id):
+        if not (320 <= width <= 2560 and 240 <= height <= 1600) or app_id not in installed_apps():
+            self.request.sendall(b"\x01")
+            return
+        with LOCK:
+            if not DISPLAY_NUMBERS or app_id in ACTIVE_APPS:
+                self.request.sendall(b"\x02")
+                return
+            number = DISPLAY_NUMBERS.pop()
+            ACTIVE_APPS.add(app_id)
+        try:
+            with tempfile.TemporaryDirectory(prefix="ubuntuvm-app-") as directory, socket.socket(socket.AF_UNIX) as rfb:
+                window = AppWindow(app_id, number, width, height, Path(directory))
+                try:
+                    try:
+                        window.open(self.request, rfb)
+                    except (OSError, RuntimeError, subprocess.SubprocessError):
+                        self.request.sendall(b"\x03")
+                        raise
+                    self.request.sendall(b"\x00")
+                    window.relay(self.request, rfb)
+                finally:
+                    window.close()
+        finally:
+            with LOCK:
+                DISPLAY_NUMBERS.add(number)
+                ACTIVE_APPS.remove(app_id)
+
+
+class Broker(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    slots = threading.BoundedSemaphore(MAX_WINDOWS + 4)
+
+    def process_request(self, request, address):
+        if self.slots.acquire(blocking=False):
+            try:
+                super().process_request(request, address)
+            except BaseException:
+                self.slots.release()
+                raise
+        else:
+            self.shutdown_request(request)
+
+    def process_request_thread(self, request, address):
+        try:
+            super().process_request_thread(request, address)
+        finally:
+            self.slots.release()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--launch":
+        launch_app(sys.argv[2])
+    else:
+        token = re.search(r"(?:^| )ubuntuvm\.apps_token=([0-9a-f]{32})(?= |$)",
+                          Path("/proc/cmdline").read_text().strip())
+        if token:
+            with Broker(ADDRESS, Request) as broker:
+                broker.auth = f"UVAP1 {token[1]}\n".encode("ascii")
+                broker.serve_forever()

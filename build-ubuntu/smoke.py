@@ -5,6 +5,7 @@ from contextlib import ExitStack
 import gzip
 import json
 from pathlib import Path
+import secrets
 import socket
 import struct
 import subprocess
@@ -34,6 +35,10 @@ def connect_rfb(stack, path):
     sock.settimeout(30)
     sock.connect(str(path))
     stream = stack.enter_context(sock.makefile("rb"))
+    return sock, stream, *rfb_handshake(sock, stream)
+
+
+def rfb_handshake(sock, stream):
     greeting = read_exact(stream, 12)
     assert greeting == b"RFB 003.008\n", greeting
     sock.sendall(greeting)
@@ -45,7 +50,101 @@ def connect_rfb(stack, path):
     width, height = struct.unpack(">HH", read_exact(stream, 4))
     read_exact(stream, 16)
     name_length, = struct.unpack(">I", read_exact(stream, 4))
-    return sock, stream, width, height, read_exact(stream, name_length)
+    return width, height, read_exact(stream, name_length)
+
+
+def app_request(stack, root, token, command, timeout=40):
+    sock = stack.enter_context(socket.socket(socket.AF_UNIX))
+    sock.settimeout(timeout)
+    sock.connect(str(root / "apps.sock"))
+    sock.sendall(f"UVAP1 {token}\n{command}\n".encode())
+    stream = stack.enter_context(sock.makefile("rb"))
+    assert read_exact(stream, 1) == b"\x00", command
+    return sock, stream
+
+
+def test_app_frames(sock, stream, size, incremental):
+    sock.sendall(struct.pack("!BBHHHH", 3, incremental, 0, 0, *size))
+    assert read_exact(stream, 1) == b"\0", "Expected an app frame"
+    _, count = struct.unpack("!BH", read_exact(stream, 3))
+    layout = None
+    received_pixels = False
+    for _ in range(count):
+        x, y, w, h, encoding = struct.unpack("!HHHHi", read_exact(stream, 12))
+        if encoding == -308:
+            screens = read_exact(stream, 4)[0]
+            assert screens == 1 and y == 0, (screens, x, y)
+            screen, _, _, _, _, flags = struct.unpack("!IHHHHI", read_exact(stream, 16))
+            layout = (x, (w, h), screen, flags)
+        else:
+            assert encoding == 0, encoding
+            read_exact(stream, w * h * 4)
+            received_pixels |= w > 0 and h > 0
+    return layout, received_pixels
+
+
+def verify_app_windows(root, token):
+    with ExitStack() as stack:
+        deadline = time.monotonic() + 15
+        while True:
+            try:
+                _, catalog = app_request(stack, root, token, "LIST", timeout=3)
+                break
+            except (ConnectionError, EOFError, TimeoutError):
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.5)
+        apps = {}
+        count, = struct.unpack("!I", read_exact(catalog, 4))
+        for _ in range(count):
+            entry = []
+            for _ in range(2):
+                length, = struct.unpack("!H", read_exact(catalog, 2))
+                entry.append(read_exact(catalog, length).decode())
+            apps[entry[0]] = entry[1]
+
+        initial = (900, 700)
+        windows = []
+        for app in ("org.gnome.Nautilus.desktop", "org.gnome.Terminal.desktop"):
+            assert app in apps, apps
+            sock, stream = app_request(stack, root, token, f"OPEN {initial[0]} {initial[1]} {app}")
+            w, h, _ = rfb_handshake(sock, stream)
+            assert (w, h) == initial, (w, h)
+            pixel_format = bytes((0, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0))
+            sock.sendall(pixel_format + struct.pack("!BBHii", 2, 0, 2, 0, -308))
+            layout = None
+            deadline = time.monotonic() + 30
+            painted = False
+            while time.monotonic() < deadline:
+                # TigerVNC sends a screen layout in response to each full request.
+                update, painted = test_app_frames(sock, stream, initial, incremental=layout is not None)
+                layout = update or layout
+                if painted and layout:
+                    break
+                time.sleep(0.3)
+            else:
+                raise AssertionError(f"No application frame for {app}, layout={layout}, painted={painted}")
+            windows.append((sock, stream, layout))
+            print(f"Opened {apps[app]} and received its own RFB display.", flush=True)
+
+        sock, stream, (_, _, screen, flags) = windows[1]
+        new_size = (800, 500)
+        sock.sendall(struct.pack("!BBHHBBIHHHHI", 251, 0, *new_size, 1, 0, screen, 0, 0, *new_size, flags))
+        for _ in range(4):
+            layout, _ = test_app_frames(sock, stream, new_size, incremental=True)
+            if layout and layout[:2] == (1, new_size):
+                break
+        else:
+            raise AssertionError("The guest app rejected its Android window size")
+
+        # Alt+F4 reaches Openbox in the terminal's display and closes just that app.
+        for keysym, pressed in ((0xffe9, 1), (0xffc1, 1), (0xffc1, 0), (0xffe9, 0)):
+            sock.sendall(struct.pack("!BBHI", 4, pressed, 0, keysym))
+        assert stream.read(1) == b"", "The terminal should close its application display"
+        files_socket, files_stream, _ = windows[0]
+        test_app_frames(files_socket, files_stream, initial, incremental=False)
+        assert test_app_frames(files_socket, files_stream, initial, incremental=True)[1], "Nautilus must remain connected"
+        print("Resized and closed Terminal while Nautilus remained open.", flush=True)
 
 
 def read_frame(stream, rgb, width, height):
@@ -154,7 +253,7 @@ def shut_down(path):
                         break
 
 
-def main(artifacts, screenshot, legacy):
+def main(artifacts, screenshot, legacy, app_windows):
     with tempfile.TemporaryDirectory(prefix="ubuntuvm_") as location:
         root = Path(location)
         disk = root / "system.img"
@@ -171,6 +270,11 @@ def main(artifacts, screenshot, legacy):
         boot_parameters = "root=/dev/vda rw rootwait console=ttyAMA0 systemd.journald.forward_to_console=1"
         if not legacy:
             boot_parameters += " ubuntuvm.display=virtio-gpu"
+        token = secrets.token_hex(16)
+        network = f"user,id=net,restrict=on,hostfwd=unix:{root / 'desktop.sock'}-:5900"
+        if app_windows:
+            boot_parameters += f" ubuntuvm.apps_token={token}"
+            network += f",hostfwd=unix:{root / 'apps.sock'}-:5901"
         with log.open("wb") as output:
             qemu = subprocess.Popen([
                 "qemu-system-aarch64", "-machine", "virt", "-accel", "tcg,thread=multi",
@@ -181,12 +285,16 @@ def main(artifacts, screenshot, legacy):
                 "-append", boot_parameters,
                 "-drive", "file=system.img,format=raw,if=none,id=system",
                 "-device", "virtio-blk-pci,drive=system",
-                "-netdev", f"user,id=net,restrict=on,hostfwd=unix:{root / 'desktop.sock'}-:5900",
+                "-netdev", network,
                 "-device", "virtio-net-pci,netdev=net,romfile=",
             ], cwd=root, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT)
             try:
-                wait_for(log, b"Ready!", qemu, 240)
-                verify_desktop(root, screenshot, legacy)
+                if app_windows:
+                    wait_for(log, b"Started ubuntuvm-app-windows.service", qemu, 120)
+                    verify_app_windows(root, token)
+                else:
+                    wait_for(log, b"Ready!", qemu, 240)
+                    verify_desktop(root, screenshot, legacy)
                 shut_down(root / "qmp.sock")
                 assert qemu.wait(timeout=30) == 0
                 print("Guest shut down cleanly through QMP.", flush=True)
@@ -204,5 +312,8 @@ if __name__ == "__main__":
     parser.add_argument("artifacts", type=Path)
     parser.add_argument("screenshot", type=Path, nargs="?")
     parser.add_argument("--legacy", action="store_true", help="boot with the TigerVNC desktop")
+    parser.add_argument("--app-windows", action="store_true", help="verify separate Ubuntu app displays")
     options = parser.parse_args()
-    main(options.artifacts.resolve(), options.screenshot, options.legacy)
+    if options.legacy and options.app_windows:
+        parser.error("--app-windows requires the virtio-gpu desktop image")
+    main(options.artifacts.resolve(), options.screenshot, options.legacy, options.app_windows)

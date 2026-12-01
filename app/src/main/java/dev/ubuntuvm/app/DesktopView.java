@@ -37,6 +37,12 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
     private int mouseDeviceId = NO_MOUSE;
     private float pointerX = 0.5f;
     private float pointerY = 0.5f;
+    private boolean appWindow;
+    private final Runnable resizeDisplay = () -> {
+        if (session != null && getWidth() > 0 && getHeight() > 0) {
+            session.requestSize(windowSize(getWidth(), getHeight()));
+        }
+    };
 
     DesktopView(Context context) {
         super(context);
@@ -86,7 +92,12 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
     public void onInputDeviceChanged(int id) {}
 
     void connect(RfbSession.Connector connector, Runnable frameReady, Runnable failed) {
+        connect(connector, frameReady, failed, false);
+    }
+
+    void connect(RfbSession.Connector connector, Runnable frameReady, Runnable failed, boolean appWindow) {
         if (session != null) return;
+        this.appWindow = appWindow;
         RfbSession[] opening = new RfbSession[1];
         opening[0] = new RfbSession(this::postInvalidateOnAnimation, () -> post(() -> {
             if (session == opening[0]) {
@@ -102,8 +113,9 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
             }
         }), sharedDisplay, mode -> post(() -> {
             if (session == opening[0]) sharedDisplay.show(mode);
-        }));
+        }), appWindow);
         session = opening[0];
+        if (appWindow) resizeDisplay.run();
         session.start(connector, () -> post(() -> {
             if (session != opening[0]) return;
             if (mouseDeviceId == NO_MOUSE) session.pointer(pointerX, pointerY, 0, 0);
@@ -112,7 +124,27 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
         }));
     }
 
+    static RfbSession.Size windowSize(int width, int height) {
+        float scale = Math.min(1f, Math.min(1920f / width, 1200f / height));
+        return new RfbSession.Size(Math.max(320, Math.round(width * scale)),
+                Math.max(240, Math.round(height * scale)));
+    }
+
+    void closeApp() {
+        if (session != null) session.closeApp();
+    }
+
+    @Override
+    protected void onSizeChanged(int w, int h, int oldWidth, int oldHeight) {
+        super.onSizeChanged(w, h, oldWidth, oldHeight);
+        if (appWindow) {
+            removeCallbacks(resizeDisplay);
+            postDelayed(resizeDisplay, 200);
+        }
+    }
+
     void disconnect() {
+        removeCallbacks(resizeDisplay);
         touchpad.cancel();
         mouseDeviceId = NO_MOUSE;
         if (session != null) session.close();
@@ -309,6 +341,7 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
     private void releaseInput() {
         touchpad.cancel();
         if (session != null) {
+            if (appWindow && mouseDeviceId != NO_MOUSE) session.pointer(pointerX, pointerY, 0, 0);
             for (int index = 0; index < heldKeys.size(); index++) {
                 session.key(heldKeys.keyAt(index), heldKeys.valueAt(index), false, false);
             }
