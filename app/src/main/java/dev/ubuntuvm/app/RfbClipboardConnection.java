@@ -18,15 +18,11 @@ final class RfbClipboardConnection implements AutoCloseable {
         return clipboard;
     }
 
-    boolean isClosed() {
-        return closed;
+    void start(RfbSession.Connector connector, Runnable disconnected) {
+        new Thread(() -> read(connector, disconnected), "Ubuntu clipboard connection").start();
     }
 
-    void start(RfbSession.Connector connector) {
-        new Thread(() -> read(connector), "Ubuntu clipboard connection").start();
-    }
-
-    private void read(RfbSession.Connector connector) {
+    private void read(RfbSession.Connector connector, Runnable disconnected) {
         try (LocalSocket connection = connector.open(RfbSession.DesktopChannel.INPUT)) {
             socket = connection;
             if (closed) return;
@@ -43,6 +39,7 @@ final class RfbClipboardConnection implements AutoCloseable {
             if (!closed) Log.w("UbuntuVM", "Clipboard connection failed.", error);
         } finally {
             close();
+            disconnected.run();
         }
     }
 

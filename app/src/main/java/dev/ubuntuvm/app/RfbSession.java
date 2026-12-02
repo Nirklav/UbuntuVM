@@ -76,6 +76,10 @@ final class RfbSession implements AutoCloseable {
         new Thread(() -> read(connector), "Ubuntu desktop reader").start();
     }
 
+    RfbClipboard clipboard() {
+        return clipboard;
+    }
+
     private void read(Connector connector) {
         try (LocalSocket connection = connector.open(DesktopChannel.INPUT)) {
             socket = connection;

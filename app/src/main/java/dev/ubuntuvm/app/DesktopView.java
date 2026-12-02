@@ -125,13 +125,17 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
     }
 
     static RfbSession.Size windowSize(int width, int height) {
-        float scale = Math.min(1f, Math.min(1920f / width, 1200f / height));
+        float scale = Math.min(1f, Math.min(2560f / width, 1440f / height));
         return new RfbSession.Size(Math.max(320, Math.round(width * scale)),
                 Math.max(240, Math.round(height * scale)));
     }
 
     void closeApp() {
         if (session != null) session.closeApp();
+    }
+
+    RfbClipboard clipboard() {
+        return session.clipboard();
     }
 
     @Override

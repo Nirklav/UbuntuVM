@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="launcher_background">#F7E8DE</color>
+    <color name="vm_accent">#FFB08A</color>
+    <color name="vm_accent_ink">#2F1712</color>
+    <color name="vm_panel_background">#211A24</color>
+    <color name="vm_panel_surface">#302633</color>
+    <color name="vm_panel_text">#FFF6F2</color>
+    <color name="vm_panel_secondary">#D6C4CF</color>
+</resources>

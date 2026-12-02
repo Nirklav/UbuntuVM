@@ -14,6 +14,9 @@ import tempfile
 import time
 
 
+VIRTIO_GPU_SIZE = (2560, 1440)
+
+
 def wait_for(path, marker, qemu, seconds):
     deadline = time.monotonic() + seconds
     while qemu.poll() is None and time.monotonic() < deadline:
@@ -103,13 +106,26 @@ def verify_app_windows(root, token):
                 entry.append(read_exact(catalog, length).decode())
             apps[entry[0]] = entry[1]
 
-        initial = (900, 700)
+        qhd_size = (2560, 1440)
         windows = []
-        for app in ("org.gnome.Nautilus.desktop", "org.gnome.Terminal.desktop"):
+        icons = set()
+        for app, size in (("org.gnome.Nautilus.desktop", qhd_size),
+                          ("org.gnome.Terminal.desktop", (900, 700))):
             assert app in apps, apps
-            sock, stream = app_request(stack, root, token, f"OPEN {initial[0]} {initial[1]} {app}")
+            with ExitStack() as icon_request:
+                _, icon_stream = app_request(icon_request, root, token, f"ICON {app}", timeout=10)
+                length, = struct.unpack("!I", read_exact(icon_stream, 4))
+                assert 24 <= length <= 64 * 1024, length
+                icon = read_exact(icon_stream, length)
+                assert icon[:16] == b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR", app
+                width, height = struct.unpack("!II", icon[16:24])
+                assert 0 < width <= 96 and 0 < height <= 96, (app, width, height)
+                assert icon not in icons, f"Duplicate icon for {app}"
+                icons.add(icon)
+                print(f"Received the Ubuntu shortcut icon for {apps[app]}.", flush=True)
+            sock, stream = app_request(stack, root, token, f"OPEN {size[0]} {size[1]} {app}")
             w, h, _ = rfb_handshake(sock, stream)
-            assert (w, h) == initial, (w, h)
+            assert (w, h) == size, (w, h)
             pixel_format = bytes((0, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0))
             sock.sendall(pixel_format + struct.pack("!BBHii", 2, 0, 2, 0, -308))
             layout = None
@@ -117,7 +133,7 @@ def verify_app_windows(root, token):
             painted = False
             while time.monotonic() < deadline:
                 # TigerVNC sends a screen layout in response to each full request.
-                update, painted = test_app_frames(sock, stream, initial, incremental=layout is not None)
+                update, painted = test_app_frames(sock, stream, size, incremental=layout is not None)
                 layout = update or layout
                 if painted and layout:
                     break
@@ -125,14 +141,13 @@ def verify_app_windows(root, token):
             else:
                 raise AssertionError(f"No application frame for {app}, layout={layout}, painted={painted}")
             windows.append((sock, stream, layout))
-            print(f"Opened {apps[app]} and received its own RFB display.", flush=True)
+            print(f"Opened {apps[app]} at {w}x{h} and received its own RFB display.", flush=True)
 
         sock, stream, (_, _, screen, flags) = windows[1]
-        new_size = (800, 500)
-        sock.sendall(struct.pack("!BBHHBBIHHHHI", 251, 0, *new_size, 1, 0, screen, 0, 0, *new_size, flags))
+        sock.sendall(struct.pack("!BBHHBBIHHHHI", 251, 0, *qhd_size, 1, 0, screen, 0, 0, *qhd_size, flags))
         for _ in range(4):
-            layout, _ = test_app_frames(sock, stream, new_size, incremental=True)
-            if layout and layout[:2] == (1, new_size):
+            layout, _ = test_app_frames(sock, stream, qhd_size, incremental=True)
+            if layout and layout[:2] == (1, qhd_size):
                 break
         else:
             raise AssertionError("The guest app rejected its Android window size")
@@ -142,9 +157,9 @@ def verify_app_windows(root, token):
             sock.sendall(struct.pack("!BBHI", 4, pressed, 0, keysym))
         assert stream.read(1) == b"", "The terminal should close its application display"
         files_socket, files_stream, _ = windows[0]
-        test_app_frames(files_socket, files_stream, initial, incremental=False)
-        assert test_app_frames(files_socket, files_stream, initial, incremental=True)[1], "Nautilus must remain connected"
-        print("Resized and closed Terminal while Nautilus remained open.", flush=True)
+        test_app_frames(files_socket, files_stream, qhd_size, incremental=False)
+        assert test_app_frames(files_socket, files_stream, qhd_size, incremental=True)[1], "Nautilus must remain connected"
+        print(f"Resized Terminal to {qhd_size[0]}x{qhd_size[1]} and closed it while Nautilus remained open.", flush=True)
 
 
 def read_frame(stream, rgb, width, height):
@@ -186,7 +201,8 @@ def verify_desktop(root, screenshot, legacy):
         else:
             assert name == b"UbuntuVM-virtio-gpu-input", name
             display, stream, width, height, _ = connect_rfb(stack, root / "scanout.sock")
-        assert (width, height) == (1600, 900), (width, height)
+        expected_size = (1600, 900) if legacy else VIRTIO_GPU_SIZE
+        assert (width, height) == expected_size, (width, height)
         pixel_format = bytes((0, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255,
                               0, 255, 16, 8, 0, 0, 0, 0))
         display.sendall(pixel_format + struct.pack(">BBHii", 2, 0, 2, 0, -239))
@@ -279,7 +295,8 @@ def main(artifacts, screenshot, legacy, app_windows):
             qemu = subprocess.Popen([
                 "qemu-system-aarch64", "-machine", "virt", "-accel", "tcg,thread=multi",
                 "-cpu", "max", "-smp", "4", "-m", "2048", "-display", "none", "-nodefaults",
-                "-device", "virtio-gpu-pci,xres=1600,yres=900", "-vnc", "unix:scanout.sock",
+                "-device", f"virtio-gpu-pci,xres={VIRTIO_GPU_SIZE[0]},yres={VIRTIO_GPU_SIZE[1]}",
+                "-vnc", "unix:scanout.sock",
                 "-serial", "stdio", "-monitor", "none", "-qmp", "unix:qmp.sock,server=on,wait=off",
                 "-kernel", str(artifacts / "kernel"), "-initrd", str(artifacts / "initrd"),
                 "-append", boot_parameters,
@@ -289,11 +306,10 @@ def main(artifacts, screenshot, legacy, app_windows):
                 "-device", "virtio-net-pci,netdev=net,romfile=",
             ], cwd=root, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT)
             try:
+                wait_for(log, b"Ready!", qemu, 240)
                 if app_windows:
-                    wait_for(log, b"Started ubuntuvm-app-windows.service", qemu, 120)
                     verify_app_windows(root, token)
                 else:
-                    wait_for(log, b"Ready!", qemu, 240)
                     verify_desktop(root, screenshot, legacy)
                 shut_down(root / "qmp.sock")
                 assert qemu.wait(timeout=30) == 0

@@ -27,6 +27,39 @@ diff --git a/meson.build b/meson.build
  subdir('qga')
  
  # Don't build qemu-keymap if xkbcommon is not explicitly enabled
+diff --git a/include/hw/display/edid.h b/include/hw/display/edid.h
+--- a/include/hw/display/edid.h
++++ b/include/hw/display/edid.h
+@@ -14,6 +14,8 @@ typedef struct qemu_edid_info {
+     uint32_t    maxx;
+     uint32_t    maxy;
+     uint32_t    refresh_rate;
++    uint16_t    fallback_x;
++    uint16_t    fallback_y;
+ } qemu_edid_info;
+ 
+ void qemu_edid_generate(uint8_t *edid, size_t size,
+diff --git a/hw/display/edid-generate.c b/hw/display/edid-generate.c
+--- a/hw/display/edid-generate.c
++++ b/hw/display/edid-generate.c
+@@ -526,6 +526,17 @@ void qemu_edid_generate(uint8_t *edid, size_t size,
+         desc = edid_desc_next(edid, dta, desc);
+     }
+ 
++    if (desc && info->fallback_x && info->fallback_y &&
++        info->fallback_x < 4096 && info->fallback_y < 4096) {
++        Timings fallback;
++        generate_timings(&fallback, refresh_rate, info->fallback_x, info->fallback_y);
++        if (fallback.clock < 65536) {
++            edid_desc_timing(desc, &fallback, info->fallback_x, info->fallback_y,
++                             width_mm, height_mm);
++            desc = edid_desc_next(edid, dta, desc);
++        }
++    }
++
+     while (desc) {
+         edid_desc_dummy(desc);
+         desc = edid_desc_next(edid, dta, desc);
 diff --git a/contrib/vhost-user-gpu/vhost-user-gpu.c b/contrib/vhost-user-gpu/vhost-user-gpu.c
 --- a/contrib/vhost-user-gpu/vhost-user-gpu.c
 +++ b/contrib/vhost-user-gpu/vhost-user-gpu.c
@@ -56,7 +89,7 @@ diff --git a/contrib/vhost-user-gpu/vhost-user-gpu.c b/contrib/vhost-user-gpu/vh
  static char *opt_render_node;
  static gboolean opt_virgl;
 +#else
-+enum { UML_GPU_WIDTH = 1600, UML_GPU_HEIGHT = 900, UML_GPU_MAX_DIMENSION = 4096 };
++enum { UML_GPU_WIDTH = 2560, UML_GPU_HEIGHT = 1440, UML_GPU_MAX_DIMENSION = 4096 };
 +static pixman_image_t *uml_gpu_surface(VuGpu *gpu);
 +static void uml_gpu_display_message(VuGpu *gpu, const VhostUserGpuMsg *message);
 +static void uml_gpu_display_update(VuGpu *gpu, int x, int y, int w, int h);
@@ -100,7 +133,7 @@ diff --git a/contrib/vhost-user-gpu/vhost-user-gpu.c b/contrib/vhost-user-gpu/vh
  static gboolean
  get_display_info_cb(gint fd, GIOCondition condition, gpointer user_data)
  {
-@@ -350,6 +372,42 @@
+@@ -350,6 +372,47 @@
      cmd->state = VG_CMD_STATE_PENDING;
  }
  
@@ -128,7 +161,12 @@ diff --git a/contrib/vhost-user-gpu/vhost-user-gpu.c b/contrib/vhost-user-gpu/vh
 +        .hdr.type = VIRTIO_GPU_RESP_OK_EDID,
 +        .size = cpu_to_le32(sizeof(response.edid)),
 +    };
-+    qemu_edid_info info = { .prefx = UML_GPU_WIDTH, .prefy = UML_GPU_HEIGHT };
++    qemu_edid_info info = {
++        .prefx = UML_GPU_WIDTH,
++        .prefy = UML_GPU_HEIGHT,
++        .fallback_x = 1600,
++        .fallback_y = 900,
++    };
 +
 +    VUGPU_FILL_CMD(request);
 +    if (request.scanout != 0) {

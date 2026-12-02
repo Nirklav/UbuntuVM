@@ -35,7 +35,7 @@ The app keeps its `dev.ubuntuvm.app` application ID and uses the existing disk a
 
 The bundled GNOME session is available when UbuntuVM creates a disk from the new image. An existing disk boots the desktop installed on that disk.
 
-The translucent button on the right edge of the desktop opens the VM controls. Use this menu to reconnect to the desktop, minimize the app, or shut down Ubuntu. In full-screen mode, the menu can also show the Android system bars.
+The translucent button on the right edge of the desktop opens the UbuntuVM controls panel. Use **Session** to reconnect to the desktop, minimize the app, or shut down Ubuntu. In full-screen mode, this section can also show the Android system bars.
 
 New UbuntuVM disks also let `ubuntu` shut down from the GNOME system menu without a password. For an existing UbuntuVM disk that prompts for a password, run this once in the Ubuntu terminal.
 
@@ -55,7 +55,7 @@ The touchscreen works as a touchpad. Swipe with one finger to move the pointer r
 
 To type with the Android keyboard, select the text field in Ubuntu and choose **Show keyboard** in the VM controls. Choose **Hide keyboard** to restore the full desktop area.
 
-To copy text between Android and Ubuntu, copy it in the source app and choose **Send clipboard to Ubuntu** or **Get clipboard from Ubuntu** in the VM controls. Then paste in the destination app. Both commands support Unicode and multiline text and run on demand.
+Copy and paste plain text normally between Android, the Ubuntu desktop, and separate Ubuntu app windows. UbuntuVM syncs Unicode and multiline text automatically. If you copy in another Android app, the text becomes available in Ubuntu as soon as an UbuntuVM window receives focus, because Android restricts background clipboard reads.
 
 New UbuntuVM disks include TigerVNC 1.16.2. To enable the clipboard on an existing Ubuntu 24.04 disk, copy [install-tigervnc.sh](build-ubuntu/install-tigervnc.sh) into Ubuntu and run these commands in the guest terminal. Then shut down Ubuntu and start it again.
 
@@ -68,7 +68,13 @@ The Android UML services build uses the standalone `contrib/vhost-user-gpu` code
 
 ## Open an Ubuntu app in its own window
 
-Start Ubuntu, open the VM controls at the right edge, and choose **Open Ubuntu app in a window**. Tap an installed app to start it in its own Android task. UbuntuVM requests a resizable window where Android supports it, including in DeX. If One UI opens the app full screen, open **Recents**, tap the icon above its card, and choose **Open in pop-up view**.
+Choose **Ubuntu apps** on the UbuntuVM start screen to start Ubuntu and open the app list. If Ubuntu is running, open the controls panel at the right edge and choose **Ubuntu apps**. Search for an app by name or desktop entry ID and tap it to start it in its own Android task. UbuntuVM requests a resizable window where Android supports it, including in DeX. If One UI opens the app full screen, open **Recents**, tap the icon above its card, and choose **Open in pop-up view**.
+
+To pin an app icon, tap **+** next to an app in **Ubuntu apps** and confirm in your launcher. In launchers that offer shortcuts in the widget picker, you can also select **Ubuntu app shortcut** and choose an app. The launcher displays the app name and icon on the Home screen. Tap the icon to open the app in its own window. UbuntuVM starts Ubuntu automatically when needed or uses the current session and brings an existing app window forward.
+
+UbuntuVM uses its own icon when the guest cannot supply an app icon. For an existing disk with app windows already enabled, update `app-windows.py` and install the GTK introspection package using the instructions below to get the Ubuntu app icons.
+
+The guest service reads the desktop entries visible to the Ubuntu user through GIO. It includes entries with an `Exec` command so that the separate X11 session can start them. An app still needs to support running in that session.
 
 To resize a floating window in One UI, drag its outer edge. Drag the handle at the top to move it. UbuntuVM adjusts the Linux application's available space to match the Android window.
 
@@ -78,7 +84,7 @@ New UbuntuVM disks include the window service. To enable it on your existing Ubu
 
 ```sh
 sudo apt update
-sudo apt install --no-install-recommends openbox wmctrl python3-gi x11-utils xauth dbus-x11
+sudo apt install --no-install-recommends openbox wmctrl python3-gi gir1.2-gtk-3.0 x11-utils xauth dbus-x11
 sudo install -m 0644 app-windows.py /usr/local/libexec/ubuntuvm/app-windows.py
 sudo install -m 0644 ubuntuvm-app-windows.service /etc/systemd/system/
 sudo systemctl enable ubuntuvm-app-windows.service

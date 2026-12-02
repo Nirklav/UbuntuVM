@@ -13,7 +13,7 @@ RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         ca-certificates dbus-x11 dbus-user-session iproute2 libpam-systemd sudo systemd systemd-sysv udev \
         fonts-dejavu-core fonts-ubuntu util-linux \
-        x11-utils xauth xserver-xorg-core libgl1-mesa-dri libegl-mesa0 openbox wmctrl python3-gi \
+        x11-utils xauth xserver-xorg-core libgl1-mesa-dri libegl-mesa0 openbox wmctrl python3-gi gir1.2-gtk-3.0 \
         ubuntu-session ubuntu-settings ubuntu-wallpapers yaru-theme-gtk yaru-theme-icon \
         gnome-shell-extension-appindicator gnome-shell-extension-desktop-icons-ng \
         gnome-shell-extension-ubuntu-dock gnome-shell-extension-ubuntu-tiling-assistant \

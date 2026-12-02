@@ -22,18 +22,51 @@ ADDRESS = ("10.0.2.15", 5901)
 MAX_APPS = 512
 MAX_WINDOWS = 6
 MAX_BUFFER = 256 * 1024
+ICON_SIZE = 96
+MAX_ICON_BYTES = 64 * 1024
 DISPLAY_NUMBERS = set(range(31, 31 + MAX_WINDOWS))
 ACTIVE_APPS = set()
 LOCK = threading.Lock()
+ICON_LOCK = threading.Lock()
 APP_ID = re.compile(r"[^\x00-\x20\x7f/]{1,255}\.desktop\Z")
 
 
 def installed_apps():
-    apps = [app for app in Gio.AppInfo.get_all()
-            if app.get_id() and len(app.get_id().encode("utf-8")) <= 255
-            and APP_ID.fullmatch(app.get_id()) and app.should_show()]
+    apps = []
+    for app in Gio.AppInfo.get_all():
+        app_id = app.get_id()
+        if not app_id or len(app_id.encode("utf-8")) > 255 or not APP_ID.fullmatch(app_id):
+            continue
+        # The separate X11 session launches through Exec with D-Bus activation disabled.
+        if (isinstance(app, Gio.DesktopAppInfo) and app.should_show()
+                and (app.get_string("Exec") or "").strip()):
+            apps.append(app)
     apps.sort(key=lambda app: (app.get_display_name().casefold(), app.get_id()))
     return {app.get_id(): app for app in apps[:MAX_APPS]}
+
+
+def application_icon(app_id):
+    app = installed_apps().get(app_id)
+    icon = app.get_icon() if app is not None else None
+    if icon is None:
+        return None
+    # A private icon theme can resolve GIO icons before or without a desktop display.
+    with ICON_LOCK:
+        try:
+            import gi
+            gi.require_version("Gtk", "3.0")
+            from gi.repository import Gtk
+
+            theme = Gtk.IconTheme.new()
+            theme.set_custom_theme("Yaru")
+            info = theme.lookup_by_gicon(icon, ICON_SIZE, Gtk.IconLookupFlags.FORCE_SIZE)
+            if info is not None:
+                success, png = info.load_icon().save_to_bufferv("png", [], [])
+                if success and len(png) <= MAX_ICON_BYTES:
+                    return png
+        except (ImportError, ValueError, GLib.Error):
+            pass
+    return None
 
 
 def launch_app(app_id):
@@ -210,6 +243,9 @@ class Request(socketserver.BaseRequestHandler):
                     for value in (app_id, app.get_display_name()[:256]):
                         encoded = value.encode("utf-8")
                         client.sendall(struct.pack("!H", len(encoded)) + encoded)
+            elif command.startswith(b"ICON ") and command.endswith(b"\n"):
+                png = application_icon(command[5:-1].decode("utf-8"))
+                client.sendall(b"\x00" + struct.pack("!I", len(png)) + png if png else b"\x01")
             elif command.startswith(b"OPEN ") and command.endswith(b"\n"):
                 _, width, height, app_id = command[:-1].decode("utf-8").split(" ", 3)
                 self.open_window(int(width), int(height), app_id)

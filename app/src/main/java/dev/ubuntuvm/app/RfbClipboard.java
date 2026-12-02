@@ -7,7 +7,7 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
-import java.util.function.Consumer;
+import java.util.Arrays;
 import java.util.zip.DeflaterOutputStream;
 import java.util.zip.InflaterInputStream;
 
@@ -28,15 +28,23 @@ final class RfbClipboard {
     private boolean available;
     private boolean closed;
     private byte[] localText;
-    private Consumer<String> receiver;
-    private boolean waitingForData;
+    private Listener listener;
+    private long requestedAt;
+
+    interface Listener {
+        void ready();
+
+        void copied(String text, long timestamp);
+    }
 
     RfbClipboard(RfbInputQueue output) {
         this.output = output;
     }
 
-    synchronized boolean available() {
-        return available && !closed;
+    synchronized void setListener(Listener listener) {
+        if (closed) return;
+        this.listener = listener;
+        if (available && listener != null) listener.ready();
     }
 
     static byte[] encodeText(String text) {
@@ -46,31 +54,17 @@ final class RfbClipboard {
         return bytes.length < MAX_TEXT_BYTES ? bytes : null;
     }
 
-    synchronized boolean send(byte[] text) {
-        if (!available() || !offer(NOTIFY | TEXT)) return false;
+    synchronized void send(byte[] text, long timestamp) {
+        if (!available || closed || requestedAt > timestamp
+                || Arrays.equals(text, localText) || !offer(NOTIFY | TEXT)) return;
         // Xvnc can wait until a guest app pastes before requesting the data.
         localText = text;
-        return true;
-    }
-
-    synchronized boolean request(Consumer<String> receiver) {
-        if (!available() || this.receiver != null || !offer(PEEK)) return false;
-        this.receiver = receiver;
-        waitingForData = false;
-        return true;
-    }
-
-    synchronized void cancelRequest(Consumer<String> receiver) {
-        if (this.receiver == receiver) {
-            this.receiver = null;
-            waitingForData = false;
-        }
+        requestedAt = 0;
     }
 
     synchronized void close() {
         closed = true;
-        receiver = null;
-        waitingForData = false;
+        listener = null;
         localText = null;
     }
 
@@ -107,6 +101,7 @@ final class RfbClipboard {
             if (payload != null && payload.length == expectedLength && (flags & FEATURES) == FEATURES) {
                 // Request guest text explicitly by advertising a zero unsolicited size.
                 available = output.offer(out -> write(out, CAPS | FEATURES, new byte[Integer.BYTES]));
+                if (available && listener != null) listener.ready();
             }
             return;
         }
@@ -117,15 +112,19 @@ final class RfbClipboard {
             }
             case PEEK -> offer(localText == null ? NOTIFY : NOTIFY | TEXT);
             case NOTIFY -> {
-                if (receiver == null) return;
-                if ((flags & TEXT) == 0) completeRequest(null);
-                else if (!waitingForData) {
-                    waitingForData = offer(REQUEST | TEXT);
-                    if (!waitingForData) completeRequest(null);
-                }
+                requestedAt = 0;
+                if ((flags & TEXT) == 0) return;
+                localText = null;
+                // A new selection can invalidate a request that the server hasn't answered.
+                if (listener != null && offer(REQUEST | TEXT)) requestedAt = System.currentTimeMillis();
             }
             case PROVIDE -> {
-                if (waitingForData && (flags & TEXT) != 0) completeRequest(decodeText(payload));
+                if (requestedAt == 0 || (flags & TEXT) == 0) return;
+                long timestamp = requestedAt;
+                requestedAt = 0;
+                if (listener == null) return;
+                String text = decodeText(payload);
+                if (text != null && !text.isEmpty()) listener.copied(text, timestamp);
             }
             default -> { }
         }
@@ -142,13 +141,6 @@ final class RfbClipboard {
             }
             write(out, PROVIDE | TEXT, bytes.toByteArray());
         });
-    }
-
-    private void completeRequest(String text) {
-        Consumer<String> callback = receiver;
-        receiver = null;
-        waitingForData = false;
-        callback.accept(text);
     }
 
     private static String decodeText(byte[] payload) {

@@ -1,5 +1,6 @@
 package dev.ubuntuvm.app;
 
+import android.app.Activity;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -30,6 +31,7 @@ public final class VmService extends Service {
     private static final String CHANNEL = "vm";
     private static final int NOTIFICATION = 1;
     private static final long BOOT_TIMEOUT_MS = 180_000;
+    private static final long CLIPBOARD_RECONNECT_MS = 2000;
     // Allow the supervisor's 15-second guest shutdown deadline and process-group cleanup.
     private static final long SHUTDOWN_WAIT_SECONDS = 20;
     private static final int UML_SHUTDOWN_TIMEOUT_EXIT = 124; // build-uml/supervisor.c
@@ -46,6 +48,7 @@ public final class VmService extends Service {
 
     private static final class Run {
         final UmlEngine engine;
+        final ClipboardSync clipboardSync;
         final GuestRuntime.StartupCancellation startup = new GuestRuntime.StartupCancellation();
         final CompletableFuture<Process> process = new CompletableFuture<>();
         final CompletableFuture<String> stopFinished = new CompletableFuture<>();
@@ -54,11 +57,13 @@ public final class VmService extends Service {
         RfbClipboardConnection clipboard;
         String stopReason = "";
 
-        Run(UmlEngine engine) {
+        Run(UmlEngine engine, ClipboardSync clipboardSync) {
             this.engine = engine;
+            this.clipboardSync = clipboardSync;
         }
 
         void closeClipboard() {
+            clipboardSync.close();
             if (clipboard != null) clipboard.close();
             clipboard = null;
         }
@@ -76,14 +81,24 @@ public final class VmService extends Service {
         }
 
         RfbSession.Connector desktopConnector() {
-            Run run = active;
-            if (run != null && state.phase() == Phase.READY) openClipboard(run);
-            return connectorFor(run);
+            return connectorFor(active);
         }
 
-        RfbClipboard clipboard() {
+        void setClipboardFocused(Activity window, boolean focused) {
             Run run = active;
-            return run != null && state.phase() == Phase.READY ? openClipboard(run) : null;
+            if (run != null && state.phase() == Phase.READY) {
+                run.clipboardSync.setFocused(window, focused);
+            }
+        }
+
+        void attachClipboard(RfbClipboard clipboard) {
+            Run run = active;
+            if (run != null && state.phase() == Phase.READY) run.clipboardSync.attach(clipboard);
+        }
+
+        void detachClipboard(RfbClipboard clipboard) {
+            Run run = active;
+            if (run != null) run.clipboardSync.detach(clipboard);
         }
 
         GuestApps applications() {
@@ -109,13 +124,15 @@ public final class VmService extends Service {
         };
     }
 
-    private RfbClipboard openClipboard(Run run) {
+    private void openClipboard(Run run) {
         // Keep one connection per guest across Activity stops and recreation.
-        if (run.clipboard == null || run.clipboard.isClosed()) {
-            run.clipboard = new RfbClipboardConnection();
-            run.clipboard.start(connectorFor(run));
-        }
-        return run.clipboard.clipboard();
+        if (run.clipboard != null) run.clipboardSync.detach(run.clipboard.clipboard());
+        RfbClipboardConnection connection = new RfbClipboardConnection();
+        run.clipboard = connection;
+        run.clipboardSync.attach(connection.clipboard());
+        connection.start(connectorFor(run), () -> main.postDelayed(() -> {
+            if (active == run && !run.stopping && run.clipboard == connection) openClipboard(run);
+        }, CLIPBOARD_RECONNECT_MS));
     }
 
     @Override
@@ -134,7 +151,7 @@ public final class VmService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (active == null) {
-            Run run = new Run(new UmlEngine(getApplicationContext()));
+            Run run = new Run(new UmlEngine(getApplicationContext()), new ClipboardSync(this, main));
             active = run;
             publish(Phase.STARTING, getString(R.string.vm_preparing_disk));
             startForeground(NOTIFICATION, notification(R.string.vm_notification_starting));

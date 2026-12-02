@@ -1,15 +1,23 @@
 package dev.ubuntuvm.app;
 
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.net.LocalSocket;
 
 import java.io.DataInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
+import java.util.regex.Pattern;
 
 final class GuestApps {
+    private static final int MAX_ICON_BYTES = 64 * 1024;
+    private static final int MAX_ICON_EDGE = 96;
+    private static final Pattern DIACRITICS = Pattern.compile("\\p{M}+");
     private final File path;
     private final String auth;
 
@@ -31,6 +39,41 @@ final class GuestApps {
             for (int i = 0; i < count; i++) apps.add(new Application(readString(input), readString(input)));
             return apps;
         }
+    }
+
+    Bitmap icon(Application app) throws IOException {
+        try (LocalSocket socket = GuestRuntime.connect(path)) {
+            socket.setSoTimeout(5_000);
+            DataInputStream input = request(socket, "ICON " + app.id());
+            if (input.readUnsignedByte() != 0) return null;
+            int length = input.readInt();
+            if (length <= 0 || length > MAX_ICON_BYTES) throw new IOException("Invalid Ubuntu icon size.");
+            byte[] png = new byte[length];
+            input.readFully(png);
+            BitmapFactory.Options options = new BitmapFactory.Options();
+            options.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(png, 0, length, options);
+            if (!"image/png".equals(options.outMimeType)
+                    || options.outWidth > MAX_ICON_EDGE || options.outHeight > MAX_ICON_EDGE) {
+                throw new IOException("Invalid Ubuntu app icon.");
+            }
+            return BitmapFactory.decodeByteArray(png, 0, length);
+        }
+    }
+
+    static List<Application> filter(List<Application> installed, String query) {
+        String key = searchKey(query.trim());
+        if (key.isEmpty()) return installed;
+        List<Application> matches = new ArrayList<>();
+        for (Application app : installed) {
+            if (searchKey(app.name()).contains(key) || searchKey(app.id()).contains(key)) matches.add(app);
+        }
+        return matches;
+    }
+
+    private static String searchKey(String text) {
+        String decomposed = Normalizer.normalize(text.toLowerCase(Locale.ROOT), Normalizer.Form.NFD);
+        return DIACRITICS.matcher(decomposed).replaceAll("");
     }
 
     private DataInputStream request(LocalSocket socket, String command) throws IOException {
