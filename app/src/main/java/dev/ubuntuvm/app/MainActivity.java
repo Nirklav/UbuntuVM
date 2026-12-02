@@ -7,7 +7,6 @@ import android.content.Intent;
 import android.content.ServiceConnection;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
-import android.graphics.Insets;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
@@ -93,12 +92,7 @@ public class MainActivity extends Activity {
 
         FrameLayout layout = new FrameLayout(this);
         layout.setBackgroundColor(0xff100f11);
-        layout.setOnApplyWindowInsetsListener((view, insets) -> {
-            Insets safe = insets.getInsets(WindowInsets.Type.systemBars()
-                    | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
-            view.setPadding(safe.left, safe.top, safe.right, safe.bottom);
-            return insets;
-        });
+        layout.setOnApplyWindowInsetsListener(DesktopView::applyWindowInsetsPadding);
 
         desktop = new DesktopView(this);
         layout.addView(desktop, new FrameLayout.LayoutParams(-1, -1));

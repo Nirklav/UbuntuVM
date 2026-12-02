@@ -32,8 +32,8 @@ public final class VmService extends Service {
     private static final int NOTIFICATION = 1;
     private static final long BOOT_TIMEOUT_MS = 180_000;
     private static final long CLIPBOARD_RECONNECT_MS = 2000;
-    // Allow the supervisor's 15-second guest shutdown deadline and process-group cleanup.
-    private static final long SHUTDOWN_WAIT_SECONDS = 20;
+    // Allow 15 seconds for mconsole, 120 seconds for guest shutdown, and process-group cleanup.
+    private static final long SHUTDOWN_WAIT_SECONDS = 140;
     private static final int UML_SHUTDOWN_TIMEOUT_EXIT = 124; // build-uml/supervisor.c
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Connection binder = new Connection();

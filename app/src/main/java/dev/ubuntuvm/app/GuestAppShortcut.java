@@ -38,19 +38,17 @@ final class GuestAppShortcut {
                     .setIcon(icon)
                     .setIntent(GuestAppActivity.launchIntent(activity, app))
                     .build();
-            boolean supported = manager.isRequestPinShortcutSupported();
-            if (supported && manager.requestPinShortcut(shortcut, null)) return;
-            if (fromPicker && !supported) {
+            if (fromPicker) {
                 Intent result = manager.createShortcutResultIntent(shortcut);
-                if (result != null) {
-                    activity.setResult(Activity.RESULT_OK, result);
-                    return;
-                }
+                if (result != null) activity.setResult(Activity.RESULT_OK, result);
+                else showFailure(activity, R.string.vm_guest_app_shortcut_unsupported);
+            } else if (!manager.isRequestPinShortcutSupported()) {
+                showFailure(activity, R.string.vm_guest_app_shortcut_unsupported);
+            } else if (!manager.requestPinShortcut(shortcut, null)) {
+                showFailure(activity, R.string.vm_guest_app_shortcut_failed);
             }
-            showFailure(activity, supported ? R.string.vm_guest_app_shortcut_failed
-                    : R.string.vm_guest_app_shortcut_unsupported);
         } catch (IllegalStateException | IllegalArgumentException error) {
-            Log.w("UbuntuVM", "Could not pin Ubuntu app shortcut.", error);
+            Log.w("UbuntuVM", "Could not create Ubuntu app shortcut.", error);
             showFailure(activity, R.string.vm_guest_app_shortcut_failed);
         } finally {
             if (fromPicker) activity.finish();

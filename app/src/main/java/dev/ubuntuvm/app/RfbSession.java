@@ -5,6 +5,8 @@ import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.RectF;
 import android.net.LocalSocket;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
 import android.view.Surface;
 
@@ -14,7 +16,6 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
-import java.util.function.Consumer;
 
 final class RfbSession implements AutoCloseable {
     private static final byte[] VERSION = "RFB 003.008\n".getBytes(StandardCharsets.US_ASCII);
@@ -26,33 +27,29 @@ final class RfbSession implements AutoCloseable {
     private final Object pixelsLock = new Object();
     private final RfbInputQueue inputEvents = new RfbInputQueue();
     private final RfbClipboard clipboard = new RfbClipboard(inputEvents);
-    private final Runnable invalidate;
-    private final Runnable disconnected;
-    private final Consumer<Cursor> cursorChanged;
+    private final Handler main = new Handler(Looper.getMainLooper());
     private final SharedFramebufferView sharedDisplay;
-    private final Consumer<SharedFramebufferView.Mode> sharedMode;
     private final boolean resizeWindow;
+    private volatile Listener listener;
+    // These events are recorded on the main thread, even between view attachments.
+    private Cursor cursor;
+    private boolean cursorKnown;
+    private boolean ready;
+    private boolean disconnected;
     private volatile LocalSocket socket;
     private volatile LocalSocket framebufferSocket;
     private volatile boolean inputReady;
     private volatile boolean closed;
     private Bitmap pixels;
     private int width, height;
-    private Runnable firstFrame;
     private Size requestedSize;
     private Size sentSize;
     private Size serverSize;
     private Screen resizeScreen;
     private Size refusedSize;
 
-    RfbSession(Runnable invalidate, Runnable disconnected, Consumer<Cursor> cursorChanged,
-               SharedFramebufferView sharedDisplay, Consumer<SharedFramebufferView.Mode> sharedMode,
-               boolean resizeWindow) {
-        this.invalidate = invalidate;
-        this.disconnected = disconnected;
-        this.cursorChanged = cursorChanged;
+    RfbSession(SharedFramebufferView sharedDisplay, boolean resizeWindow) {
         this.sharedDisplay = sharedDisplay;
-        this.sharedMode = sharedMode;
         this.resizeWindow = resizeWindow;
     }
 
@@ -71,8 +68,32 @@ final class RfbSession implements AutoCloseable {
         LocalSocket open(DesktopChannel channel) throws IOException;
     }
 
-    void start(Connector connector, Runnable firstFrame) {
-        this.firstFrame = firstFrame;
+    interface Listener {
+        void redraw();
+
+        void firstFrame();
+
+        void disconnected();
+
+        void cursorChanged(Cursor cursor);
+
+        void sharedModeChanged(SharedFramebufferView.Mode mode);
+    }
+
+    // Attachment and event delivery other than redraw are confined to the main thread.
+    void setListener(Listener listener) {
+        this.listener = listener;
+        if (listener == null) return;
+        if (cursorKnown) listener.cursorChanged(cursor);
+        if (ready) listener.firstFrame();
+        if (disconnected && this.listener == listener) listener.disconnected();
+    }
+
+    boolean resizesWindow() {
+        return resizeWindow;
+    }
+
+    void start(Connector connector) {
         new Thread(() -> read(connector), "Ubuntu desktop reader").start();
     }
 
@@ -90,6 +111,7 @@ final class RfbSession implements AutoCloseable {
             DesktopInfo desktop = handshake(input, stream);
             if (desktop.inputOnly()) {
                 if (closed) return;
+                if (sharedDisplay == null) throw new IOException("Unexpected shared framebuffer.");
                 try (LocalSocket framebuffer = connector.open(DesktopChannel.FRAMEBUFFER)) {
                     framebufferSocket = framebuffer;
                     if (closed) return;
@@ -105,7 +127,10 @@ final class RfbSession implements AutoCloseable {
         } catch (IOException error) {
             if (!closed) {
                 Log.w("UbuntuVM", "Desktop connection failed.", error);
-                disconnected.run();
+                main.post(() -> {
+                    disconnected = true;
+                    if (listener != null) listener.disconnected();
+                });
             }
         } finally {
             close();
@@ -126,7 +151,7 @@ final class RfbSession implements AutoCloseable {
                             || mode.width() != frame.width() || mode.height() != frame.height()) {
                         if (mode != null && mode.hardware() && !frame.hardware()) framebuffer.useSoftware();
                         mode = new SharedFramebufferView.Mode(frame.hardware(), frame.width(), frame.height());
-                        sharedMode.accept(mode);
+                        showSharedMode(mode);
                     }
                     try {
                         Surface surface = sharedDisplay.awaitSurface(mode);
@@ -145,20 +170,20 @@ final class RfbSession implements AutoCloseable {
                         }
                     }
                 }
-                if (frame.cursorChanged()) cursorChanged.accept(framebuffer.cursor(frame));
+                if (frame.cursorChanged()) updateCursor(framebuffer.cursor(frame));
                 framebuffer.acknowledge(fallback);
                 if (frame.hasDamage() && !fallback && !started) {
                     connection.setSoTimeout(0);
                     frameReady();
                     started = true;
                 }
-                if (resized) invalidate.run();
+                if (resized) redraw();
             }
         } catch (LinkageError error) {
             throw new IOException("Cannot initialize the shared framebuffer.", error);
         } finally {
-            sharedMode.accept(null);
-            cursorChanged.accept(null);
+            showSharedMode(null);
+            updateCursor(null);
         }
     }
 
@@ -191,7 +216,7 @@ final class RfbSession implements AutoCloseable {
                     frameReady();
                     started = true;
                 }
-                invalidate.run();
+                redraw();
             }
             synchronized (stream) {
                 RfbMessages.requestUpdate(stream, pixels.getWidth(), pixels.getHeight(), pixels == previous);
@@ -200,10 +225,29 @@ final class RfbSession implements AutoCloseable {
     }
 
     private void frameReady() {
-        if (firstFrame != null) {
-            firstFrame.run();
-            firstFrame = null;
-        }
+        main.post(() -> {
+            ready = true;
+            if (listener != null) listener.firstFrame();
+        });
+    }
+
+    private void redraw() {
+        Listener current = listener;
+        if (current != null) current.redraw();
+    }
+
+    private void updateCursor(Cursor shape) {
+        main.post(() -> {
+            cursor = shape;
+            cursorKnown = true;
+            if (listener != null) listener.cursorChanged(shape);
+        });
+    }
+
+    private void showSharedMode(SharedFramebufferView.Mode mode) {
+        main.post(() -> {
+            if (listener != null) listener.sharedModeChanged(mode);
+        });
     }
 
     private void replaceFramebuffer(int width, int height) {
@@ -286,7 +330,7 @@ final class RfbSession implements AutoCloseable {
                 updated = false;
             }
         }
-        if (cursorUpdated) cursorChanged.accept(cursor);
+        if (cursorUpdated) updateCursor(cursor);
         return updated;
     }
 

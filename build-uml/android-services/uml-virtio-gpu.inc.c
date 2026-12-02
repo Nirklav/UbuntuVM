@@ -125,7 +125,6 @@ int main(int argc, char **argv)
     g_source_remove(window_probe);
 #endif
     g_source_remove(framebuffer_watch);
-    if (device.framebuffer.publish) g_source_remove(device.framebuffer.publish);
     uml_fb_disconnect(&device.framebuffer);
     if (gpu->virgl_inited) uml_virgl_destroy(gpu);
     if (device.connected) vg_destroy(gpu);

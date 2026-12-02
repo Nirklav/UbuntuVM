@@ -16,7 +16,8 @@
 
 #define GPU_SOCKET "virtio-gpu.sock"
 #define FRAMEBUFFER_SOCKET "framebuffer.sock"
-#define SHUTDOWN_TIMEOUT_MS 15000
+#define MCONSOLE_WAIT_MS 15000
+#define GRACEFUL_SHUTDOWN_MS 120000
 #define EXIT_SHUTDOWN_TIMEOUT 124 /* VmService.UML_SHUTDOWN_TIMEOUT_EXIT */
 
 static void prepare_child(pid_t parent, int fd)
@@ -213,33 +214,35 @@ int main(int argc, char **argv)
             fputs("UML network router exited.\n", stderr);
             router = -1;
             if (!deadline)
-                deadline = milliseconds() + SHUTDOWN_TIMEOUT_MS;
+                deadline = milliseconds() + MCONSOLE_WAIT_MS;
         }
         if (graphics > 0 && collect(graphics, &backend_status)) {
             fputs("UML graphics backend exited.\n", stderr);
             graphics = -1;
             if (!deadline)
-                deadline = milliseconds() + SHUTDOWN_TIMEOUT_MS;
+                deadline = milliseconds() + MCONSOLE_WAIT_MS;
         }
         if (!deadline && poll(&input, 1, 0) > 0) {
             char command;
             if (read(STDIN_FILENO, &command, 1) == 1 && command == 'q')
-                deadline = milliseconds() + SHUTDOWN_TIMEOUT_MS;
+                deadline = milliseconds() + MCONSOLE_WAIT_MS;
             else
                 input.fd = -1;
         }
         if (deadline) {
-            if (!poweroff_sent)
-                poweroff_sent = request_poweroff();
             if (milliseconds() >= deadline)
                 break;
+            if (!poweroff_sent && request_poweroff()) {
+                poweroff_sent = 1;
+                deadline = milliseconds() + GRACEFUL_SHUTDOWN_MS;
+            }
         }
         struct timespec delay = { .tv_nsec = 200000000 };
         int signal = sigtimedwait(&signals, NULL, &delay);
         if ((signal == SIGTERM || signal == SIGINT || signal == SIGHUP) && !deadline)
-            deadline = milliseconds() + SHUTDOWN_TIMEOUT_MS;
+            deadline = milliseconds() + MCONSOLE_WAIT_MS;
     }
-    fputs("UML shutdown timed out.\n", stderr);
+    fputs(poweroff_sent ? "UML shutdown timed out.\n" : "UML mconsole did not accept poweroff.\n", stderr);
     terminate(guest);
     terminate(router);
     terminate(graphics);

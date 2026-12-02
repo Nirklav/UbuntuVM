@@ -157,8 +157,14 @@ def verify_app_windows(root, token):
             sock.sendall(struct.pack("!BBHI", 4, pressed, 0, keysym))
         assert stream.read(1) == b"", "The terminal should close its application display"
         files_socket, files_stream, _ = windows[0]
-        test_app_frames(files_socket, files_stream, qhd_size, incremental=False)
-        assert test_app_frames(files_socket, files_stream, qhd_size, incremental=True)[1], "Nautilus must remain connected"
+        # TigerVNC spends each full request on a layout update while ExtendedDesktopSize is enabled.
+        files_socket.sendall(struct.pack("!BBHi", 2, 0, 1, 0))
+        for _ in range(4):
+            _, painted = test_app_frames(files_socket, files_stream, qhd_size, incremental=False)
+            if painted:
+                break
+        else:
+            raise AssertionError("Nautilus did not send pixels after Terminal closed")
         print(f"Resized Terminal to {qhd_size[0]}x{qhd_size[1]} and closed it while Nautilus remained open.", flush=True)
 
 

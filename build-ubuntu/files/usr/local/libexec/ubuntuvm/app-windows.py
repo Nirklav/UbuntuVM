@@ -98,7 +98,7 @@ class AppWindow:
         self.rfb = str(directory / "vnc")
         self.authority = str(directory / "auth")
         self.processes = []
-        self.windows = set()
+        self.checked_windows = set()
         self.screen_size = None
         runtime = directory / "runtime"
         runtime.mkdir(mode=0o700)
@@ -116,27 +116,43 @@ class AppWindow:
         self.processes.append(process)
         return process
 
+    def run_x11(self, *command):
+        try:
+            return subprocess.run(command, env=self.env, capture_output=True,
+                                  timeout=2, check=True).stdout
+        except (OSError, subprocess.SubprocessError):
+            return None
+
     def windows_visible(self):
-        properties = subprocess.run(["xprop", "-root", "_NET_CLIENT_LIST", "_NET_DESKTOP_GEOMETRY"],
-                                    env=self.env, capture_output=True, timeout=2, check=False)
-        windows = set(re.findall(rb"\b0x[0-9a-f]+\b", properties.stdout))
-        size = re.search(rb"_NET_DESKTOP_GEOMETRY\(CARDINAL\) = (\d+, \d+)", properties.stdout)
-        screen_size = size[1] if size else None
+        properties = self.run_x11("xprop", "-root", "_NET_CLIENT_LIST", "_NET_DESKTOP_GEOMETRY")
+        if properties is None:
+            return None
+        clients = re.search(rb"^_NET_CLIENT_LIST\(WINDOW\): window id # *(.*)$", properties, re.MULTILINE)
+        if clients is None:
+            return None
+        ids = clients[1].strip()
+        if ids and not re.fullmatch(rb"0x[0-9a-f]+(?:, 0x[0-9a-f]+)*", ids):
+            return None
+        windows = set(ids.split(b", ")) if ids else set()
+        size = re.search(rb"^_NET_DESKTOP_GEOMETRY\(CARDINAL\) = (\d+, \d+)$", properties, re.MULTILINE)
         # GTK apps can restore their own size during startup. Maximize the mapped
         # client and reapply the request if the Android window changes the X11 screen.
-        changed = windows if screen_size != self.screen_size else windows - self.windows
-        for xid in changed:
-            self.maximize_window(xid.decode("ascii"))
-        self.windows = windows
-        self.screen_size = screen_size
+        if size is not None and size[1] != self.screen_size:
+            self.checked_windows.clear()
+            self.screen_size = size[1]
+        self.checked_windows.intersection_update(windows)
+        for xid in windows - self.checked_windows:
+            if self.maximize_window(xid.decode("ascii")):
+                self.checked_windows.add(xid)
         return bool(windows)
 
     def maximize_window(self, xid):
-        kind = subprocess.run(["xprop", "-id", xid, "_OB_APP_TYPE", "WM_TRANSIENT_FOR"], env=self.env,
-                              capture_output=True, timeout=2, check=False)
-        if b'= "normal"' in kind.stdout and b"WM_TRANSIENT_FOR(WINDOW)" not in kind.stdout:
-            subprocess.run(["wmctrl", "-ir", xid, "-b", "add,maximized_vert,maximized_horz"],
-                           env=self.env, timeout=2, check=False)
+        kind = self.run_x11("xprop", "-id", xid, "_OB_APP_TYPE", "WM_TRANSIENT_FOR")
+        if kind is None:
+            return False
+        if b'= "normal"' in kind and b"WM_TRANSIENT_FOR(WINDOW)" not in kind:
+            return self.run_x11("wmctrl", "-ir", xid, "-b", "add,maximized_vert,maximized_horz") is not None
+        return True
 
     def wait_until(self, client, process, condition, seconds, stage):
         deadline = time.monotonic() + seconds
@@ -168,9 +184,8 @@ class AppWindow:
         wm = self.start_process("openbox", "--config-file", "/etc/xdg/openbox/rc.xml", "--sm-disable")
 
         def manager_ready():
-            state = subprocess.run(["xprop", "-root", "_NET_SUPPORTING_WM_CHECK"], env=self.env,
-                                   capture_output=True, timeout=2, check=False)
-            return b"# 0x" in state.stdout
+            state = self.run_x11("xprop", "-root", "_NET_SUPPORTING_WM_CHECK")
+            return state is not None and b"# 0x" in state
 
         self.wait_until(client, wm, manager_ready, 5, "window manager")
         app = self.start_process("dbus-run-session", "--", sys.executable, __file__, "--launch", self.app_id)
@@ -186,7 +201,10 @@ class AppWindow:
         while True:
             now = time.monotonic()
             if now >= check_at:
-                if self.windows_visible():
+                visible = self.windows_visible()
+                now = time.monotonic()
+                # Require two seconds of consecutive, confirmed empty samples.
+                if visible is not False:
                     missing_since = None
                 elif missing_since is None:
                     missing_since = now

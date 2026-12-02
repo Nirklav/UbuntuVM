@@ -26,16 +26,28 @@ typedef struct UmlMediaCodec {
     int submitted;
 } UmlMediaCodec;
 
-static int uml_codec_io(int fd, void *buffer, size_t size, int send)
+static void uml_codec_disconnect(UmlMediaCodec *codec)
+{
+    if (codec->fd >= 0) {
+        close(codec->fd);
+        codec->fd = -1;
+    }
+}
+
+static int uml_codec_io(UmlMediaCodec *codec, void *buffer, size_t size, int send)
 {
     uint8_t *bytes = buffer;
 
+    if (codec->fd < 0)
+        return AVERROR_EXTERNAL;
     while (size) {
-        ssize_t n = send ? write(fd, bytes, size) : read(fd, bytes, size);
+        ssize_t n = send ? write(codec->fd, bytes, size) : read(codec->fd, bytes, size);
         if (n < 0 && errno == EINTR)
             continue;
-        if (n <= 0)
+        if (n <= 0) {
+            uml_codec_disconnect(codec);
             return AVERROR_EXTERNAL;
+        }
         bytes += n;
         size -= n;
     }
@@ -45,7 +57,7 @@ static int uml_codec_io(int fd, void *buffer, size_t size, int send)
 static int uml_codec_status(UmlMediaCodec *codec)
 {
     uint8_t response[4];
-    int ret = uml_codec_io(codec->fd, response, sizeof(response), 0);
+    int ret = uml_codec_io(codec, response, sizeof(response), 0);
 
     if (ret < 0)
         return ret;
@@ -53,7 +65,9 @@ static int uml_codec_status(UmlMediaCodec *codec)
     case UML_CODEC_OK:    return 0;
     case UML_CODEC_AGAIN: return AVERROR(EAGAIN);
     case UML_CODEC_END:   return AVERROR_EOF;
-    default:              return AVERROR_EXTERNAL;
+    default:
+        uml_codec_disconnect(codec);
+        return AVERROR_EXTERNAL;
     }
 }
 
@@ -63,7 +77,7 @@ static void uml_codec_close(UmlMediaCodec **codec_ptr)
 
     if (!codec)
         return;
-    close(codec->fd);
+    uml_codec_disconnect(codec);
     av_bsf_free(&codec->annexb);
     av_packet_free(&codec->packet);
     av_freep(codec_ptr);
@@ -144,8 +158,8 @@ static UmlMediaCodec *uml_codec_open(AVCodecContext *avctx)
     AV_WB32(request + 8, avctx->width);
     AV_WB32(request + 12, avctx->height);
     AV_WB32(request + 16, config_size);
-    if (uml_codec_io(fd, request, sizeof(request), 1) < 0 ||
-        uml_codec_io(fd, config, config_size, 1) < 0 || uml_codec_status(codec) < 0)
+    if (uml_codec_io(codec, request, sizeof(request), 1) < 0 ||
+        uml_codec_io(codec, config, config_size, 1) < 0 || uml_codec_status(codec) < 0)
         goto fail;
     av_log(avctx, AV_LOG_VERBOSE, "Using Android MediaCodec for video decoding\n");
     return codec;
@@ -171,9 +185,9 @@ static int uml_codec_submit(AVCodecContext *avctx, UmlMediaCodec *codec)
     AV_WB32(request + 4, !codec->packet->size);
     AV_WB64(request + 8, pts == AV_NOPTS_VALUE ? 0 : pts);
     AV_WB32(request + 16, codec->packet->size);
-    ret = uml_codec_io(codec->fd, request, sizeof(request), 1);
+    ret = uml_codec_io(codec, request, sizeof(request), 1);
     if (ret >= 0)
-        ret = uml_codec_io(codec->fd, codec->packet->data, codec->packet->size, 1);
+        ret = uml_codec_io(codec, codec->packet->data, codec->packet->size, 1);
     if (ret >= 0)
         ret = uml_codec_status(codec);
     if (ret >= 0) {
@@ -215,25 +229,42 @@ static int uml_codec_send(AVCodecContext *avctx, UmlMediaCodec *codec, const AVP
     return ret == AVERROR(EAGAIN) ? 0 : ret;
 }
 
+static void uml_codec_discard_pixels(UmlMediaCodec *codec, size_t size)
+{
+    uint8_t buffer[4096];
+
+    while (size) {
+        size_t chunk = FFMIN(size, sizeof(buffer));
+
+        if (uml_codec_io(codec, buffer, chunk, 0) < 0)
+            return;
+        size -= chunk;
+    }
+}
+
 static int uml_codec_read_frame(AVCodecContext *avctx, UmlMediaCodec *codec, AVFrame *frame)
 {
     uint8_t request[8], metadata[28];
-    uint32_t width, height, range, space, transfer;
+    uint32_t width, height, chroma_width, chroma_height, range, space, transfer;
     int ret;
 
     AV_WB32(request, 2);
     AV_WB32(request + 4, codec->draining || codec->has_packet);
-    ret = uml_codec_io(codec->fd, request, sizeof(request), 1);
+    ret = uml_codec_io(codec, request, sizeof(request), 1);
     if (ret >= 0)
         ret = uml_codec_status(codec);
     if (ret < 0)
         return ret;
-    if (uml_codec_io(codec->fd, metadata, sizeof(metadata), 0) < 0)
+    if (uml_codec_io(codec, metadata, sizeof(metadata), 0) < 0)
         return AVERROR_EXTERNAL;
     width = AV_RB32(metadata);
     height = AV_RB32(metadata + 4);
-    if (!width || !height || width > 4096 || height > 4096 || width * height > 4096 * 2304)
+    if (!width || !height || width > 4096 || height > 4096 || width * height > 4096 * 2304) {
+        uml_codec_disconnect(codec);
         return AVERROR_EXTERNAL;
+    }
+    chroma_width = (width + 1) / 2;
+    chroma_height = (height + 1) / 2;
     frame->width = width;
     frame->height = height;
     frame->format = AV_PIX_FMT_YUV420P;
@@ -269,18 +300,22 @@ static int uml_codec_read_frame(AVCodecContext *avctx, UmlMediaCodec *codec, AVF
     if (transfer == 3)
         frame->color_trc = AVCOL_TRC_BT709;
     ret = av_frame_get_buffer(frame, 0);
-    if (ret < 0)
+    if (ret < 0) {
+        // Consume the current YUV payload before reading another command response.
+        uml_codec_discard_pixels(codec, (size_t)width * height + 2 * (size_t)chroma_width * chroma_height);
+        av_frame_unref(frame);
         return ret;
+    }
     for (int plane = 0; plane < 3; plane++) {
-        uint32_t rows = plane ? (height + 1) / 2 : height;
-        uint32_t row_size = plane ? (width + 1) / 2 : width;
+        uint32_t rows = plane ? chroma_height : height;
+        uint32_t row_size = plane ? chroma_width : width;
         uint8_t *dst = frame->data[plane];
 
         if (frame->linesize[plane] == row_size) {
-            ret = uml_codec_io(codec->fd, dst, (size_t)rows * row_size, 0);
+            ret = uml_codec_io(codec, dst, (size_t)rows * row_size, 0);
         } else {
             for (uint32_t row = 0; row < rows && ret >= 0; row++)
-                ret = uml_codec_io(codec->fd, dst + (size_t)row * frame->linesize[plane], row_size, 0);
+                ret = uml_codec_io(codec, dst + (size_t)row * frame->linesize[plane], row_size, 0);
         }
         if (ret < 0) {
             av_frame_unref(frame);
@@ -318,5 +353,5 @@ static int uml_codec_flush(UmlMediaCodec *codec)
     if (codec->annexb)
         av_bsf_flush(codec->annexb);
     codec->draining = codec->has_packet = codec->submitted = 0;
-    return uml_codec_io(codec->fd, request, sizeof(request), 1) < 0 || uml_codec_status(codec) < 0;
+    return uml_codec_io(codec, request, sizeof(request), 1) < 0 || uml_codec_status(codec) < 0;
 }

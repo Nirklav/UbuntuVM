@@ -35,7 +35,6 @@ import android.window.OnBackInvokedDispatcher;
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.List;
 import java.util.concurrent.Executor;
 import java.util.function.Consumer;
 
@@ -179,11 +178,11 @@ final class VmPanel extends Dialog {
         addMessage(content, R.string.vm_guest_apps_loading);
         new Thread(() -> {
             try {
-                List<GuestApps.Application> installed = apps.list();
+                GuestApps.Catalog installed = apps.list();
                 main.execute(() -> {
                     if (!isShowing() || catalog != page) return;
                     content.removeAllViews();
-                    if (installed.isEmpty()) addMessage(content, R.string.vm_guest_apps_empty);
+                    if (installed.applications().isEmpty()) addMessage(content, R.string.vm_guest_apps_empty);
                     else showAppList(content, installed, actions);
                 });
             } catch (IOException error) {
@@ -205,7 +204,7 @@ final class VmPanel extends Dialog {
         content.addView(retry);
     }
 
-    private void showAppList(LinearLayout content, List<GuestApps.Application> installed, CatalogActions actions) {
+    private void showAppList(LinearLayout content, GuestApps.Catalog installed, CatalogActions actions) {
         EditText search = new EditText(getContext());
         search.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         search.setSingleLine();
@@ -223,7 +222,7 @@ final class VmPanel extends Dialog {
         list.setDivider(null);
         list.setItemsCanFocus(true);
         ArrayAdapter<GuestApps.Application> adapter = new ArrayAdapter<>(getContext(),
-                android.R.layout.simple_list_item_1, new ArrayList<>(installed)) {
+                android.R.layout.simple_list_item_1, new ArrayList<>(installed.applications())) {
             @Override
             public View getView(int position, View recycled, ViewGroup parent) {
                 LinearLayout row = recycled == null ? appRow() : (LinearLayout) recycled;
@@ -252,7 +251,7 @@ final class VmPanel extends Dialog {
             @Override public void onTextChanged(CharSequence text, int start, int before, int count) {
                 adapter.setNotifyOnChange(false);
                 adapter.clear();
-                adapter.addAll(GuestApps.filter(installed, text.toString()));
+                adapter.addAll(installed.filter(text.toString()));
                 adapter.notifyDataSetChanged();
                 list.setSelection(0);
             }

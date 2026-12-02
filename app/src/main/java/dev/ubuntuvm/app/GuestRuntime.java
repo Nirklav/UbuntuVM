@@ -105,7 +105,7 @@ final class GuestRuntime {
             throws IOException {
         startup.throwIfCancelled();
         try (DataInputStream source = new DataInputStream(
-                new GZIPInputStream(context.getAssets().open("runtime/system.imgz")));
+                new GZIPInputStream(context.getAssets().open("runtime/system.imgz"), 64 * 1024));
              RandomAccessFile disk = new RandomAccessFile(temporary, "rw")) {
             disk.setLength(0);
             byte[] buffer = new byte[64 * 1024];

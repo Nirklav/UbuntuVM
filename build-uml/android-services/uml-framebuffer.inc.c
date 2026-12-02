@@ -8,6 +8,8 @@
 #define UML_FB_CURSOR_EDGE 64
 #define UML_FB_CURSOR_BYTES (UML_FB_CURSOR_EDGE * UML_FB_CURSOR_EDGE * 4)
 #define UML_FB_BYTES (UML_FB_CURSOR_BYTES + UML_FB_MAX_PIXELS * 4)
+#define UML_FB_READBACK_RETRIES 5
+#define UML_FB_READBACK_RETRY_MS 100
 
 /* The private seqpacket socket sends a UFB1 or UFB2 handshake with the memory fd,
  * followed by big-endian frame headers. Shared memory holds the native ARGB
@@ -21,7 +23,9 @@ typedef struct UmlFramebuffer {
     guint publish;
     guint watch;
     guint hardware_timeout;
+    unsigned readback_failures;
     pixman_image_t *surface;
+    pixman_image_t *shared_image;
     uint32_t cursor[UML_FB_CURSOR_EDGE * UML_FB_CURSOR_EDGE];
     int hot_x, hot_y;
     bool cursor_dirty;
@@ -78,8 +82,18 @@ static gboolean uml_fb_hardware_timeout(gpointer opaque)
     return G_SOURCE_REMOVE;
 }
 
+static void uml_fb_cancel_publish(UmlFramebuffer *fb)
+{
+    if (fb->publish) {
+        g_source_remove(fb->publish);
+        fb->publish = 0;
+    }
+    fb->readback_failures = 0;
+}
+
 static void uml_fb_disconnect(UmlFramebuffer *fb)
 {
+    uml_fb_cancel_publish(fb);
     if (fb->client < 0) {
         return;
     }
@@ -90,6 +104,7 @@ static void uml_fb_disconnect(UmlFramebuffer *fb)
     close(fb->client);
     fb->client = -1;
     if (fb->hardware) uml_fb_disable_hardware(fb);
+    g_clear_pointer(&fb->shared_image, pixman_image_unref);
     if (fb->memory) {
         qemu_memfd_free(fb->memory, UML_FB_BYTES, fb->memory_fd);
         fb->memory = NULL;
@@ -100,13 +115,23 @@ static void uml_fb_disconnect(UmlFramebuffer *fb)
 static gboolean uml_fb_publish(gpointer opaque)
 {
     UmlFramebuffer *fb = opaque;
-    fb->publish = 0;
     if (fb->client < 0 || fb->awaiting_ack || !fb->has_frame) {
+        fb->publish = 0;
         return G_SOURCE_REMOVE;
     }
-    if (!fb->hardware && fb->readback_needed && !uml_virgl_refresh(fb->gpu)) {
+    /* A successful refresh reports damage while this publish is active. */
+    bool ready = fb->hardware || !fb->readback_needed || uml_virgl_refresh(fb->gpu);
+    fb->publish = 0;
+    if (!ready) {
+        if (++fb->readback_failures <= UML_FB_READBACK_RETRIES) {
+            fb->publish = g_timeout_add(UML_FB_READBACK_RETRY_MS, uml_fb_publish, fb);
+        } else {
+            warn_report("UML VirGL scanout: shared-memory readback failed, disconnecting display client");
+            uml_fb_disconnect(fb);
+        }
         return G_SOURCE_REMOVE;
     }
+    fb->readback_failures = 0;
 
     pixman_box32_t box = fb->dirty;
     int w = box.x2 - box.x1;
@@ -118,17 +143,17 @@ static gboolean uml_fb_publish(gpointer opaque)
         return G_SOURCE_REMOVE;
     }
     if (w && !fb->hardware) {
-        pixman_image_t *image = pixman_image_create_bits(PIXMAN_a8b8g8r8,
-            fb->width, fb->height, (uint32_t *)((char *)fb->memory + UML_FB_CURSOR_BYTES),
-            fb->width * 4);
-
-        if (!image) {
-            uml_fb_disconnect(fb);
-            return G_SOURCE_REMOVE;
+        if (!fb->shared_image) {
+            fb->shared_image = pixman_image_create_bits(PIXMAN_a8b8g8r8,
+                fb->width, fb->height, (uint32_t *)((char *)fb->memory + UML_FB_CURSOR_BYTES),
+                fb->width * 4);
+            if (!fb->shared_image) {
+                uml_fb_disconnect(fb);
+                return G_SOURCE_REMOVE;
+            }
         }
-        pixman_image_composite32(PIXMAN_OP_SRC, fb->surface, NULL, image,
+        pixman_image_composite32(PIXMAN_OP_SRC, fb->surface, NULL, fb->shared_image,
                                  box.x1, box.y1, 0, 0, box.x1, box.y1, w, h);
-        pixman_image_unref(image);
     }
     if (fb->cursor_dirty) {
         hot_x = fb->hot_x;
@@ -257,11 +282,13 @@ static gboolean uml_fb_accept(gint fd, GIOCondition condition, gpointer opaque)
 
 static void uml_fb_resize(UmlFramebuffer *fb, int width, int height)
 {
+    uml_fb_cancel_publish(fb);
     if (fb->hardware_timeout) {
         g_source_remove(fb->hardware_timeout);
         fb->hardware_timeout = 0;
     }
     if (fb->hardware) uml_virgl_drop_buffers(fb->gpu);
+    g_clear_pointer(&fb->shared_image, pixman_image_unref);
     if (fb->surface) pixman_image_unref(fb->surface);
     fb->surface = width && height && (uint64_t)width * height <= UML_FB_MAX_PIXELS ?
         pixman_image_create_bits(PIXMAN_x8r8g8b8, width, height, NULL, 0) : NULL;

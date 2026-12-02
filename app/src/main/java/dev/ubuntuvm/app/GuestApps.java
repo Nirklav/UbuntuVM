@@ -4,12 +4,15 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.net.LocalSocket;
 
+import java.io.BufferedInputStream;
 import java.io.DataInputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.text.Normalizer;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.regex.Pattern;
@@ -23,28 +26,57 @@ final class GuestApps {
 
     record Application(String id, String name) {}
 
+    private record SearchEntry(Application app, String nameKey, String idKey) {}
+
+    static final class Catalog {
+        private final List<Application> applications;
+        private final List<SearchEntry> searchEntries;
+
+        private Catalog(List<Application> applications) {
+            this.applications = Collections.unmodifiableList(applications);
+            searchEntries = new ArrayList<>(applications.size());
+            for (Application app : applications) {
+                searchEntries.add(new SearchEntry(app, searchKey(app.name()), searchKey(app.id())));
+            }
+        }
+
+        List<Application> applications() {
+            return applications;
+        }
+
+        List<Application> filter(String query) {
+            String key = searchKey(query.trim());
+            if (key.isEmpty()) return applications;
+            List<Application> matches = new ArrayList<>();
+            for (SearchEntry entry : searchEntries) {
+                if (entry.nameKey().contains(key) || entry.idKey().contains(key)) matches.add(entry.app());
+            }
+            return matches;
+        }
+    }
+
     GuestApps(File path, String token) {
         this.path = path;
         auth = "UVAP1 " + token + "\n";
     }
 
-    List<Application> list() throws IOException {
+    Catalog list() throws IOException {
         try (LocalSocket socket = GuestRuntime.connect(path)) {
             socket.setSoTimeout(5_000);
-            DataInputStream input = request(socket, "LIST");
+            DataInputStream input = new DataInputStream(new BufferedInputStream(request(socket, "LIST")));
             if (input.readUnsignedByte() != 0) throw new IOException("Ubuntu app list unavailable.");
             int count = input.readInt();
             if (count < 0 || count > 512) throw new IOException("Invalid Ubuntu app count.");
             List<Application> apps = new ArrayList<>(count);
             for (int i = 0; i < count; i++) apps.add(new Application(readString(input), readString(input)));
-            return apps;
+            return new Catalog(apps);
         }
     }
 
     Bitmap icon(Application app) throws IOException {
         try (LocalSocket socket = GuestRuntime.connect(path)) {
             socket.setSoTimeout(5_000);
-            DataInputStream input = request(socket, "ICON " + app.id());
+            DataInputStream input = new DataInputStream(new BufferedInputStream(request(socket, "ICON " + app.id())));
             if (input.readUnsignedByte() != 0) return null;
             int length = input.readInt();
             if (length <= 0 || length > MAX_ICON_BYTES) throw new IOException("Invalid Ubuntu icon size.");
@@ -61,24 +93,14 @@ final class GuestApps {
         }
     }
 
-    static List<Application> filter(List<Application> installed, String query) {
-        String key = searchKey(query.trim());
-        if (key.isEmpty()) return installed;
-        List<Application> matches = new ArrayList<>();
-        for (Application app : installed) {
-            if (searchKey(app.name()).contains(key) || searchKey(app.id()).contains(key)) matches.add(app);
-        }
-        return matches;
-    }
-
     private static String searchKey(String text) {
         String decomposed = Normalizer.normalize(text.toLowerCase(Locale.ROOT), Normalizer.Form.NFD);
         return DIACRITICS.matcher(decomposed).replaceAll("");
     }
 
-    private DataInputStream request(LocalSocket socket, String command) throws IOException {
+    private InputStream request(LocalSocket socket, String command) throws IOException {
         socket.getOutputStream().write((auth + command + "\n").getBytes(StandardCharsets.UTF_8));
-        return new DataInputStream(socket.getInputStream());
+        return socket.getInputStream();
     }
 
     private static String readString(DataInputStream input) throws IOException {
@@ -115,7 +137,9 @@ final class GuestApps {
                 }
                 opening.setSoTimeout(40_000);
                 String command = "OPEN " + width + " " + height + " " + applicationId;
-                if (request(opening, command).readUnsignedByte() != 0) {
+                // RfbSession reads the rest of this stream from the same socket.
+                DataInputStream input = new DataInputStream(request(opening, command));
+                if (input.readUnsignedByte() != 0) {
                     throw new IOException("Ubuntu declined the app window request.");
                 }
                 opened = true;
@@ -128,12 +152,7 @@ final class GuestApps {
         @Override
         public synchronized void close() {
             closed = true;
-            if (socket == null) return;
-            try {
-                socket.close();
-            } catch (IOException ignored) {
-                // The guest releases the app display when the connection ends.
-            }
+            RfbSession.closeSocket(socket);
             socket = null;
         }
     }

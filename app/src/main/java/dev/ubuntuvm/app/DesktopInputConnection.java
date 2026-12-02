@@ -19,7 +19,7 @@ final class DesktopInputConnection extends BaseInputConnection {
 
     @Override
     public boolean beginBatchEdit() {
-        if (closed) return false;
+        if (closed || !view.isShowing(session)) return false;
         batchDepth++;
         return true;
     }
@@ -68,7 +68,7 @@ final class DesktopInputConnection extends BaseInputConnection {
 
     @Override
     public boolean deleteSurroundingText(int beforeLength, int afterLength) {
-        if (closed || beforeLength < 0 || afterLength < 0) return false;
+        if (closed || !view.isShowing(session) || beforeLength < 0 || afterLength < 0) return false;
         if (beforeLength == 0 && afterLength == 0) return true;
         return finishComposingText() && session.deleteText(beforeLength, afterLength);
     }

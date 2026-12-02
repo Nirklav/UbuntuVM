@@ -7,7 +7,6 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.ServiceConnection;
-import android.graphics.Insets;
 import android.graphics.Rect;
 import android.net.Uri;
 import android.os.Build;
@@ -30,8 +29,7 @@ public final class GuestAppActivity extends Activity {
     private final Consumer<VmService.State> observer = this::onVmState;
     private VmService.Connection vm;
     private VmService.State vmState;
-    private GuestApps.Window window;
-    private RfbClipboard clipboard;
+    private AppWindow window;
     private DesktopView display;
     private TextView status;
     private String appId;
@@ -39,8 +37,32 @@ public final class GuestAppActivity extends Activity {
     private boolean resumed;
     private boolean startRequested;
     private boolean bootAttempted;
-    private boolean launchFailed;
+    private LaunchFailure launchFailure;
     private boolean displayed;
+
+    private record LaunchFailure(int message, String detail) {}
+
+    private record RetainedState(AppWindow window, DesktopView.Pointer pointer, boolean startRequested,
+                                 boolean bootAttempted, LaunchFailure launchFailure) {}
+
+    private static final class AppWindow implements AutoCloseable {
+        final VmService.Connection vm;
+        final GuestApps.Window brokerWindow;
+        final RfbSession session = new RfbSession(null, true);
+
+        AppWindow(VmService.Connection vm, GuestApps.Window brokerWindow) {
+            this.vm = vm;
+            this.brokerWindow = brokerWindow;
+            vm.attachClipboard(session.clipboard());
+        }
+
+        @Override
+        public void close() {
+            vm.detachClipboard(session.clipboard());
+            session.close();
+            brokerWindow.close();
+        }
+    }
 
     static Intent launchIntent(Context context, GuestApps.Application app) {
         return new Intent(context, GuestAppActivity.class)
@@ -68,12 +90,8 @@ public final class GuestAppActivity extends Activity {
 
         @Override
         public void onServiceDisconnected(ComponentName name) {
-            detachClipboard();
-            if (vm != null) vm.setClipboardFocused(GuestAppActivity.this, false);
-            vm = null;
-            vmState = null;
-            if (window != null) finishAndRemoveTask();
-            else failLaunch(getText(R.string.vm_service_unavailable));
+            clearVmConnection();
+            onVmUnavailable();
         }
     };
 
@@ -81,6 +99,13 @@ public final class GuestAppActivity extends Activity {
     @SuppressWarnings("deprecation") // Android 11–12 use the old task description constructor.
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        RetainedState retained = (RetainedState) getLastNonConfigurationInstance();
+        if (retained != null) {
+            window = retained.window();
+            startRequested = retained.startRequested();
+            bootAttempted = retained.bootAttempted();
+            launchFailure = retained.launchFailure();
+        }
         Uri data = getIntent().getData();
         String label = getIntent().getStringExtra(LABEL);
         if (data == null || label == null || (appId = data.getLastPathSegment()) == null) {
@@ -97,12 +122,7 @@ public final class GuestAppActivity extends Activity {
 
         FrameLayout layout = new FrameLayout(this);
         layout.setBackgroundColor(0xff100f11);
-        layout.setOnApplyWindowInsetsListener((view, insets) -> {
-            Insets safe = insets.getInsets(WindowInsets.Type.systemBars()
-                    | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
-            view.setPadding(safe.left, safe.top, safe.right, safe.bottom);
-            return insets;
-        });
+        layout.setOnApplyWindowInsetsListener(DesktopView::applyWindowInsetsPadding);
         display = new DesktopView(this);
         display.setContentDescription(label);
         layout.addView(display, new FrameLayout.LayoutParams(-1, -1));
@@ -122,8 +142,15 @@ public final class GuestAppActivity extends Activity {
         layout.addView(controls, new FrameLayout.LayoutParams(buttonSize, buttonSize,
                 Gravity.CENTER_VERTICAL | Gravity.END));
         setContentView(layout);
+        if (window != null) {
+            display.setPointerPosition(retained.pointer());
+            attachWindow();
+        } else if (launchFailure != null) {
+            showLaunchFailure();
+        }
+        if (isFinishing()) return;
         bound = bindService(new Intent(this, VmService.class), connection, BIND_AUTO_CREATE);
-        if (!bound) failLaunch(getText(R.string.vm_service_unavailable));
+        if (!bound) onVmUnavailable();
     }
 
     @Override
@@ -154,18 +181,22 @@ public final class GuestAppActivity extends Activity {
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
-        if (launchFailed) retryLaunch();
+        if (launchFailure != null) retryLaunch();
     }
 
     private void onVmState(VmService.State state) {
         vmState = state;
         if (state.phase() == VmService.Phase.READY) updateClipboardFocus();
-        if (window != null && state.phase() != VmService.Phase.READY) finishAndRemoveTask();
-        else advanceLaunch();
+        if (window != null && (state.phase() != VmService.Phase.READY || window.vm != vm)) {
+            closeWindow();
+            finishAndRemoveTask();
+        } else {
+            advanceLaunch();
+        }
     }
 
     private void advanceLaunch() {
-        if (isFinishing() || launchFailed || window != null || vm == null || vmState == null) return;
+        if (isFinishing() || launchFailure != null || window != null || vm == null || vmState == null) return;
         switch (vmState.phase()) {
             case STARTING -> {
                 bootAttempted = true;
@@ -175,8 +206,7 @@ public final class GuestAppActivity extends Activity {
             case READY -> openWindow();
             case IDLE, ERROR -> {
                 if (bootAttempted) {
-                    String detail = vmState.detail();
-                    failLaunch(detail.isEmpty() ? getText(R.string.vm_guest_app_boot_interrupted) : detail);
+                    failLaunch(R.string.vm_guest_app_boot_interrupted, vmState.detail());
                 } else if (resumed && !startRequested) {
                     startRequested = true;
                     status.setText(R.string.vm_starting);
@@ -184,7 +214,7 @@ public final class GuestAppActivity extends Activity {
                         startForegroundService(new Intent(this, VmService.class));
                     } catch (IllegalStateException | SecurityException error) {
                         Log.w("UbuntuVM", "Could not start the Ubuntu service.", error);
-                        failLaunch(getText(R.string.vm_start_failed));
+                        failLaunch(R.string.vm_start_failed);
                     }
                 }
             }
@@ -194,55 +224,85 @@ public final class GuestAppActivity extends Activity {
     private void openWindow() {
         GuestApps apps = vm.applications();
         if (apps == null) {
-            failLaunch(getText(R.string.vm_guest_app_failed));
+            failLaunch(R.string.vm_guest_app_failed);
             return;
         }
-        status.setText(R.string.vm_guest_app_starting);
         Rect viewport = getWindowManager().getCurrentWindowMetrics().getBounds();
         RfbSession.Size size = DesktopView.windowSize(viewport.width(), viewport.height());
-        window = apps.new Window(appId, size.width(), size.height());
-        display.connect(window::connect, () -> {
+        AppWindow opening = new AppWindow(vm, apps.new Window(appId, size.width(), size.height()));
+        window = opening;
+        attachWindow();
+        opening.session.start(opening.brokerWindow::connect);
+    }
+
+    private void attachWindow() {
+        status.setText(R.string.vm_guest_app_starting);
+        display.attachSession(window.session, () -> {
             displayed = true;
             status.setVisibility(View.GONE);
             display.requestFocus();
         }, () -> {
-            detachClipboard();
+            closeWindow();
             if (displayed) finishAndRemoveTask();
-            else {
-                window.close();
-                window = null;
-                failLaunch(getText(R.string.vm_guest_app_failed));
-            }
-        }, true);
-        clipboard = display.clipboard();
-        vm.attachClipboard(clipboard);
+            else failLaunch(R.string.vm_guest_app_failed);
+        });
     }
 
-    private void detachClipboard() {
-        if (vm != null && clipboard != null) vm.detachClipboard(clipboard);
-        clipboard = null;
+    private void closeWindow() {
+        if (window != null) {
+            if (display != null && display.isShowing(window.session)) display.detachSession();
+            window.close();
+            window = null;
+        }
     }
 
-    private void failLaunch(CharSequence message) {
-        launchFailed = true;
-        status.setText(message);
+    private void clearVmConnection() {
+        if (vm != null) {
+            vm.setClipboardFocused(this, false);
+            vm.removeObserver(observer);
+            vm = null;
+        }
+        vmState = null;
+    }
+
+    private void onVmUnavailable() {
+        if (window != null) {
+            closeWindow();
+            finishAndRemoveTask();
+        } else {
+            failLaunch(R.string.vm_service_unavailable);
+        }
+    }
+
+    private void failLaunch(int message) {
+        failLaunch(message, "");
+    }
+
+    private void failLaunch(int message, String detail) {
+        launchFailure = new LaunchFailure(message, detail);
+        showLaunchFailure();
+    }
+
+    private void showLaunchFailure() {
+        status.setText(launchFailure.detail().isEmpty()
+                ? getText(launchFailure.message()) : launchFailure.detail());
     }
 
     private void retryLaunch() {
         startRequested = false;
         bootAttempted = false;
-        launchFailed = false;
+        launchFailure = null;
         status.setText(R.string.vm_connecting);
         if (!bound) {
             bound = bindService(new Intent(this, VmService.class), connection, BIND_AUTO_CREATE);
-            if (!bound) failLaunch(getText(R.string.vm_service_unavailable));
+            if (!bound) onVmUnavailable();
         }
         advanceLaunch();
     }
 
     private void showControls(View anchor) {
         PopupMenu menu = new PopupMenu(this, anchor);
-        if (launchFailed) {
+        if (launchFailure != null) {
             menu.getMenu().add(R.string.vm_guest_apps_retry).setOnMenuItemClickListener(item -> {
                 retryLaunch();
                 return true;
@@ -270,15 +330,21 @@ public final class GuestAppActivity extends Activity {
     }
 
     @Override
+    public Object onRetainNonConfigurationInstance() {
+        if (isFinishing()) return null;
+        DesktopView.Pointer pointer = window == null ? null : display.pointerPosition();
+        RetainedState retained = new RetainedState(window, pointer, startRequested, bootAttempted, launchFailure);
+        // The replacement activity owns the session while this instance detaches its view.
+        window = null;
+        return retained;
+    }
+
+    @Override
     protected void onDestroy() {
-        detachClipboard();
-        if (vm != null) {
-            vm.setClipboardFocused(this, false);
-            vm.removeObserver(observer);
-        }
+        if (window != null) closeWindow();
+        else if (display != null) display.detachSession();
+        clearVmConnection();
         if (bound) unbindService(connection);
-        if (display != null) display.disconnect();
-        if (window != null) window.close();
         super.onDestroy();
     }
 }

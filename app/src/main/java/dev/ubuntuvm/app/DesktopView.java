@@ -2,6 +2,7 @@ package dev.ubuntuvm.app;
 
 import android.content.Context;
 import android.graphics.Canvas;
+import android.graphics.Insets;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.Rect;
@@ -14,7 +15,9 @@ import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.PointerIcon;
+import android.view.View;
 import android.view.ViewConfiguration;
+import android.view.WindowInsets;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
@@ -66,6 +69,13 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
         addView(sharedDisplay, new LayoutParams(-1, -1));
     }
 
+    static WindowInsets applyWindowInsetsPadding(View view, WindowInsets insets) {
+        Insets safe = insets.getInsets(WindowInsets.Type.systemBars()
+                | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
+        view.setPadding(safe.left, safe.top, safe.right, safe.bottom);
+        return insets;
+    }
+
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
@@ -92,36 +102,60 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
     public void onInputDeviceChanged(int id) {}
 
     void connect(RfbSession.Connector connector, Runnable frameReady, Runnable failed) {
-        connect(connector, frameReady, failed, false);
+        if (session != null) return;
+        RfbSession opening = new RfbSession(sharedDisplay, false);
+        attachSession(opening, frameReady, failed);
+        opening.start(connector);
     }
 
-    void connect(RfbSession.Connector connector, Runnable frameReady, Runnable failed, boolean appWindow) {
-        if (session != null) return;
-        this.appWindow = appWindow;
-        RfbSession[] opening = new RfbSession[1];
-        opening[0] = new RfbSession(this::postInvalidateOnAnimation, () -> post(() -> {
-            if (session == opening[0]) {
-                disconnect();
+    void attachSession(RfbSession session, Runnable frameReady, Runnable failed) {
+        this.session = session;
+        appWindow = session.resizesWindow();
+        if (appWindow) resizeDisplay.run();
+        session.setListener(new RfbSession.Listener() {
+            @Override
+            public void redraw() {
+                postInvalidateOnAnimation();
+            }
+
+            @Override
+            public void firstFrame() {
+                if (mouseDeviceId == NO_MOUSE) session.pointer(pointerX, pointerY, 0, 0);
+                frameReady.run();
+                getContext().getSystemService(InputMethodManager.class).restartInput(DesktopView.this);
+            }
+
+            @Override
+            public void disconnected() {
+                detachSession();
                 failed.run();
             }
-        }), shape -> post(() -> {
-            if (session == opening[0]) {
+
+            @Override
+            public void cursorChanged(RfbSession.Cursor shape) {
                 cursor = shape;
                 setPointerIcon(shape != null ? PointerIcon.create(shape.bitmap(), shape.hotspotX(), shape.hotspotY())
                         : PointerIcon.getSystemIcon(getContext(), PointerIcon.TYPE_NULL));
                 postInvalidateOnAnimation();
             }
-        }), sharedDisplay, mode -> post(() -> {
-            if (session == opening[0]) sharedDisplay.show(mode);
-        }), appWindow);
-        session = opening[0];
-        if (appWindow) resizeDisplay.run();
-        session.start(connector, () -> post(() -> {
-            if (session != opening[0]) return;
-            if (mouseDeviceId == NO_MOUSE) session.pointer(pointerX, pointerY, 0, 0);
-            frameReady.run();
-            getContext().getSystemService(InputMethodManager.class).restartInput(this);
-        }));
+
+            @Override
+            public void sharedModeChanged(SharedFramebufferView.Mode mode) {
+                sharedDisplay.show(mode);
+            }
+        });
+        invalidate();
+    }
+
+    record Pointer(float x, float y) {}
+
+    Pointer pointerPosition() {
+        return new Pointer(pointerX, pointerY);
+    }
+
+    void setPointerPosition(Pointer position) {
+        pointerX = position.x();
+        pointerY = position.y();
     }
 
     static RfbSession.Size windowSize(int width, int height) {
@@ -134,8 +168,8 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
         if (session != null) session.closeApp();
     }
 
-    RfbClipboard clipboard() {
-        return session.clipboard();
+    boolean isShowing(RfbSession current) {
+        return session == current;
     }
 
     @Override
@@ -148,17 +182,23 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
     }
 
     void disconnect() {
+        RfbSession current = session;
+        detachSession();
+        if (current != null) current.close();
+    }
+
+    void detachSession() {
         removeCallbacks(resizeDisplay);
-        touchpad.cancel();
+        releaseInput();
         mouseDeviceId = NO_MOUSE;
-        if (session != null) session.close();
+        if (session != null) session.setListener(null);
         session = null;
+        appWindow = false;
         sharedDisplay.show(null);
         cursor = null;
         pointerX = pointerY = 0.5f;
         image.setEmpty();
         setPointerIcon(null);
-        heldKeys.clear();
         invalidate();
     }
 
