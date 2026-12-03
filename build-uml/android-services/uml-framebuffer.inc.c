@@ -36,6 +36,10 @@ typedef struct UmlFramebuffer {
     bool readback_needed;
     int width, height;
     pixman_box32_t dirty;
+    /* A window stream has its own buffer pool and has no CPU framebuffer. */
+    uint32_t window_stream, window_resource;
+    unsigned window_index;
+    bool window_only;
 } UmlFramebuffer;
 
 typedef enum {
@@ -45,12 +49,13 @@ typedef enum {
     UML_BUFFER_SOCKET_ERROR,
 } UmlBufferResult;
 
-static void uml_virgl_drop_buffers(VuGpu *gpu);
+static void uml_virgl_drop_buffers(UmlFramebuffer *fb);
 static void uml_virgl_release_buffer(UmlFramebuffer *fb, uint32_t generation,
                                      uint32_t slot, int fence);
 static UmlBufferResult uml_virgl_send_buffer(UmlFramebuffer *fb, uint32_t frame[8]);
 static bool uml_virgl_refresh(VuGpu *gpu);
 static void uml_fb_schedule(UmlFramebuffer *fb);
+static void uml_fb_disconnect(UmlFramebuffer *fb);
 
 static pixman_box32_t uml_fb_union(pixman_box32_t first, pixman_box32_t second)
 {
@@ -68,7 +73,7 @@ static void uml_fb_disable_hardware(UmlFramebuffer *fb)
         fb->hardware_timeout = 0;
     }
     fb->hardware = false;
-    uml_virgl_drop_buffers(fb->gpu);
+    uml_virgl_drop_buffers(fb);
     fb->dirty = (pixman_box32_t) { 0, 0, fb->width, fb->height };
 }
 
@@ -76,6 +81,11 @@ static gboolean uml_fb_hardware_timeout(gpointer opaque)
 {
     UmlFramebuffer *fb = opaque;
     fb->hardware_timeout = 0;
+    if (fb->window_only) {
+        warn_report("UML VirGL window: hardware buffers were not released");
+        uml_fb_disconnect(fb);
+        return G_SOURCE_REMOVE;
+    }
     info_report("UML VirGL scanout: hardware buffers were not released, using shared memory");
     uml_fb_disable_hardware(fb);
     uml_fb_schedule(fb);
@@ -110,6 +120,10 @@ static void uml_fb_disconnect(UmlFramebuffer *fb)
         fb->memory = NULL;
     }
     fb->awaiting_ack = false;
+    if (fb->window_only) {
+        fb->window_stream = fb->window_resource = 0;
+        fb->has_frame = false;
+    }
 }
 
 static gboolean uml_fb_publish(gpointer opaque)
@@ -186,6 +200,10 @@ static gboolean uml_fb_publish(gpointer opaque)
             w = 0;
             break;
         case UML_BUFFER_UNSUPPORTED:
+            if (fb->window_only) {
+                uml_fb_disconnect(fb);
+                return G_SOURCE_REMOVE;
+            }
             info_report("UML VirGL scanout: hardware buffer unavailable, using shared memory");
             uml_fb_disable_hardware(fb);
             uml_fb_schedule(fb);
@@ -218,6 +236,7 @@ static gboolean uml_fb_ack(gint fd, GIOCondition condition, gpointer opaque)
     union {
         uint8_t ack;
         uint32_t release[3];
+        uint32_t window[5];
     } message;
     int fence;
     ssize_t len = uml_display_receive(fd, &message, sizeof(message), &fence);
@@ -231,7 +250,32 @@ static gboolean uml_fb_ack(gint fd, GIOCondition condition, gpointer opaque)
                                  be32_to_cpu(message.release[2]), fence);
         return G_SOURCE_CONTINUE;
     }
-    bool fallback = len == 1 && message.ack == UML_DISPLAY_FALLBACK && fb->hardware;
+    if (len == sizeof(message.window) && fence < 0 && fb->window_only &&
+        be32_to_cpu(message.window[0]) == UML_DISPLAY_WINDOW_FRAME) {
+        uint32_t stream = be32_to_cpu(message.window[1]);
+        uint32_t resource = be32_to_cpu(message.window[2]);
+        uint32_t width = be32_to_cpu(message.window[3]);
+        uint32_t height = be32_to_cpu(message.window[4]);
+        if (fb->awaiting_ack || fb->publish || !stream || !resource ||
+            (fb->window_stream && fb->window_stream != stream) ||
+            !width || width > 2560 || !height || height > 1600) {
+            uml_fb_disconnect(fb);
+            return G_SOURCE_REMOVE;
+        }
+        fb->window_stream = stream;
+        if (fb->width != width || fb->height != height || fb->window_resource != resource) {
+            uml_virgl_drop_buffers(fb);
+            fb->width = width;
+            fb->height = height;
+            fb->window_resource = resource;
+        }
+        fb->has_frame = true;
+        fb->dirty = (pixman_box32_t) { 0, 0, width, height };
+        uml_fb_schedule(fb);
+        return G_SOURCE_CONTINUE;
+    }
+    bool fallback = len == 1 && message.ack == UML_DISPLAY_FALLBACK &&
+                    fb->hardware && !fb->window_only;
     if (fence >= 0) close(fence);
     if (len != 1 || fence >= 0 || !fb->awaiting_ack ||
         (message.ack != UML_DISPLAY_ACK && !fallback)) {
@@ -287,7 +331,7 @@ static void uml_fb_resize(UmlFramebuffer *fb, int width, int height)
         g_source_remove(fb->hardware_timeout);
         fb->hardware_timeout = 0;
     }
-    if (fb->hardware) uml_virgl_drop_buffers(fb->gpu);
+    if (fb->hardware) uml_virgl_drop_buffers(fb);
     g_clear_pointer(&fb->shared_image, pixman_image_unref);
     if (fb->surface) pixman_image_unref(fb->surface);
     fb->surface = width && height && (uint64_t)width * height <= UML_FB_MAX_PIXELS ?

@@ -12,7 +12,9 @@ enum {
     UML_DISPLAY_ACK = 1,
     UML_DISPLAY_FALLBACK = 2,
     UML_DISPLAY_RELEASE = 3,
+    UML_DISPLAY_WINDOW_FRAME = 4,
     UML_DISPLAY_BUFFER_COUNT = 3,
+    UML_DISPLAY_WINDOW_COUNT = 3,
     UML_DISPLAY_HARDWARE_FRAME = -1,
     UML_DISPLAY_NEW_BUFFER = 1,
 };
@@ -23,6 +25,10 @@ enum {
  * RELEASE is a packet of three big-endian words (type, generation, slot)
  * with an optional release fence fd. The one-byte ACK still protects the
  * cursor in the memfd, independently of the hardware buffer's lifetime. */
+/* UFW1 uses the same hardware frame and release packets, with no memfd.
+ * The client requests a frame with five words (4, stream, resource, width, height).
+ * A connection carries one stream. The source stays immutable until the acquire
+ * fence for the requested frame has signalled. */
 static inline ssize_t uml_display_send(int socket, const void *data, size_t size, int fd)
 {
     struct iovec iov = { .iov_base = (void *)data, .iov_len = size };

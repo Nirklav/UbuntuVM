@@ -2,6 +2,7 @@
 /* Standalone Android display entry point for the vhost-user GPU device. */
 
 #include <signal.h>
+#include <sys/un.h>
 
 #include "uml-framebuffer.inc.c"
 
@@ -15,6 +16,9 @@ static UmlFramebuffer *uml_gpu_framebuffer(VuGpu *gpu);
 typedef struct {
     VuGpu gpu;
     UmlFramebuffer framebuffer;
+#ifdef __ANDROID__
+    UmlFramebuffer windows[UML_DISPLAY_WINDOW_COUNT];
+#endif
     GMainLoop *loop;
     bool connected;
 } UmlVirtioGpu;
@@ -87,6 +91,40 @@ static gboolean uml_gpu_accept(gint listener, GIOCondition condition, gpointer o
     return G_SOURCE_REMOVE;
 }
 
+#ifdef __ANDROID__
+static gboolean uml_window_accept(gint listener, GIOCondition condition, gpointer opaque)
+{
+    UmlVirtioGpu *device = opaque;
+    int client = accept4(listener, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+    if (client < 0) return G_SOURCE_CONTINUE;
+    for (unsigned i = 0; i < ARRAY_SIZE(device->windows); i++) {
+        UmlFramebuffer *fb = &device->windows[i];
+        if (fb->client >= 0) continue;
+        if (uml_display_send(client, "UFW1", 4, -1) != 4) break;
+        fb->client = client;
+        fb->hardware = true;
+        uml_virgl_pool(fb)->logged_frame = false;
+        fb->watch = g_unix_fd_add(client, G_IO_IN | G_IO_HUP | G_IO_ERR, uml_fb_ack, fb);
+        return G_SOURCE_CONTINUE;
+    }
+    close(client);
+    return G_SOURCE_CONTINUE;
+}
+
+static int uml_window_listen(void)
+{
+    const struct sockaddr_un address = { .sun_family = AF_UNIX, .sun_path = "window.sock" };
+    int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) return -1;
+    if (bind(fd, (const struct sockaddr *)&address, sizeof(address)) < 0 ||
+        listen(fd, UML_DISPLAY_WINDOW_COUNT) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+#endif
+
 int main(int argc, char **argv)
 {
     int control_fd, framebuffer_fd;
@@ -104,6 +142,13 @@ int main(int argc, char **argv)
     };
     VuGpu *gpu = &device.gpu;
     device.framebuffer.gpu = gpu;
+#ifdef __ANDROID__
+    for (unsigned i = 0; i < ARRAY_SIZE(device.windows); i++) {
+        device.windows[i] = (UmlFramebuffer) {
+            .gpu = gpu, .client = -1, .hot_x = -1, .window_only = true, .window_index = i,
+        };
+    }
+#endif
     QTAILQ_INIT(&gpu->reslist);
     QTAILQ_INIT(&gpu->fenceq);
     gpu->virtio_config.num_scanouts = cpu_to_le32(1);
@@ -116,6 +161,11 @@ int main(int argc, char **argv)
     guint framebuffer_watch = g_unix_fd_add(framebuffer_fd, G_IO_IN, uml_fb_accept,
                                             &device.framebuffer);
     g_unix_fd_add(control_fd, G_IO_IN | G_IO_ERR | G_IO_HUP, uml_gpu_accept, &device);
+#ifdef __ANDROID__
+    int window_listener = device.framebuffer.hardware_available ? uml_window_listen() : -1;
+    guint window_watch = window_listener >= 0 ?
+        g_unix_fd_add(window_listener, G_IO_IN, uml_window_accept, &device) : 0;
+#endif
 #if defined(__ANDROID__) && defined(UBUNTUVM_WINDOW_PROBE)
     guint window_probe = g_timeout_add(250, uml_probe_window_request, gpu);
 #endif
@@ -125,6 +175,16 @@ int main(int argc, char **argv)
     g_source_remove(window_probe);
 #endif
     g_source_remove(framebuffer_watch);
+#ifdef __ANDROID__
+    if (window_watch) {
+        g_source_remove(window_watch);
+        close(window_listener);
+        unlink("window.sock");
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(device.windows); i++) {
+        uml_fb_disconnect(&device.windows[i]);
+    }
+#endif
     uml_fb_disconnect(&device.framebuffer);
     if (gpu->virgl_inited) uml_virgl_destroy(gpu);
     if (device.connected) vg_destroy(gpu);

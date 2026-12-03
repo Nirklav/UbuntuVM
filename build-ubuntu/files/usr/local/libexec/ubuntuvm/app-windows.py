@@ -21,11 +21,15 @@ from gi.repository import Gio, GLib
 ADDRESS = ("10.0.2.15", 5901)
 MAX_APPS = 512
 MAX_WINDOWS = 6
+# Match UML_DISPLAY_WINDOW_COUNT in the Android graphics backend.
+MAX_GPU_WINDOWS = 3
 MAX_BUFFER = 256 * 1024
 ICON_SIZE = 96
 MAX_ICON_BYTES = 64 * 1024
 DISPLAY_NUMBERS = set(range(31, 31 + MAX_WINDOWS))
 ACTIVE_APPS = set()
+GPU_STREAMS = set()
+WINDOW_STREAM = Path("/usr/local/libexec/ubuntuvm/window-stream")
 LOCK = threading.Lock()
 ICON_LOCK = threading.Lock()
 APP_ID = re.compile(r"[^\x00-\x20\x7f/]{1,255}\.desktop\Z")
@@ -267,6 +271,9 @@ class Request(socketserver.BaseRequestHandler):
             elif command.startswith(b"OPEN ") and command.endswith(b"\n"):
                 _, width, height, app_id = command[:-1].decode("utf-8").split(" ", 3)
                 self.open_window(int(width), int(height), app_id)
+            elif command.startswith(b"OPEN_GPU ") and command.endswith(b"\n"):
+                _, width, height, app_id = command[:-1].decode("utf-8").split(" ", 3)
+                self.open_gpu_window(int(width), int(height), app_id)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             print(f"Application window request: {error}", file=sys.stderr, flush=True)
 
@@ -298,11 +305,69 @@ class Request(socketserver.BaseRequestHandler):
                 DISPLAY_NUMBERS.add(number)
                 ACTIVE_APPS.remove(app_id)
 
+    def open_gpu_window(self, width, height, app_id):
+        if (not WINDOW_STREAM.is_file() or not (320 <= width <= 2560 and 240 <= height <= 1600)
+                or app_id not in installed_apps()):
+            self.request.sendall(b"\x01")
+            return
+        with LOCK:
+            if app_id in ACTIVE_APPS or len(GPU_STREAMS) >= MAX_GPU_WINDOWS:
+                self.request.sendall(b"\x02")
+                return
+            stream_id = secrets.randbelow(0xFFFFFFFF) + 1
+            while stream_id in GPU_STREAMS:
+                stream_id = secrets.randbelow(0xFFFFFFFF) + 1
+            GPU_STREAMS.add(stream_id)
+            ACTIVE_APPS.add(app_id)
+        try:
+            with tempfile.TemporaryDirectory(prefix="ubuntuvm-gpu-app-") as runtime:
+                self.run_gpu_window(width, height, app_id, runtime, f"{stream_id:08x}")
+        finally:
+            with LOCK:
+                ACTIVE_APPS.remove(app_id)
+                GPU_STREAMS.remove(stream_id)
+
+    def run_gpu_window(self, width, height, app_id, runtime, stream_id):
+        # GNOME opens its overview on a fresh desktop and grabs X11 input there.
+        # Opening a standalone app should switch to the normal desktop first.
+        desktop_bus = f"unix:path=/run/user/{os.getuid()}/bus"
+        try:
+            subprocess.run(["busctl", "--address=" + desktop_bus, "--auto-start=no", "--timeout=1s",
+                            "set-property", "org.gnome.Shell", "/org/gnome/Shell", "org.gnome.Shell",
+                            "OverviewActive", "b", "false"], timeout=2,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        # Keep D-Bus activation and desktop portal sockets in the app's session.
+        env = dict(os.environ, DISPLAY=":0", XAUTHORITY="/run/ubuntuvm-display/Xauthority",
+                   XDG_RUNTIME_DIR=runtime, XDG_SESSION_TYPE="x11", GDK_BACKEND="x11",
+                   QT_QPA_PLATFORM="xcb", UBUNTUVM_WINDOW_ID=stream_id)
+        client = self.request
+        client.setblocking(True)
+        app = subprocess.Popen(["dbus-run-session", "--", sys.executable, __file__, "--launch",
+                                app_id], env=env, stdin=subprocess.DEVNULL, start_new_session=True)
+        try:
+            with self.server.gpu_input_lock.open("a") as input_lock:
+                capture = subprocess.run([str(WINDOW_STREAM), str(client.fileno()), stream_id,
+                                          str(width), str(height), str(input_lock.fileno())],
+                                         env=env, pass_fds=(client.fileno(), input_lock.fileno()),
+                                         check=False)
+            if capture.returncode:
+                print(f"GPU window stream for {app_id} exited with {capture.returncode}",
+                      file=sys.stderr, flush=True)
+        finally:
+            AppWindow.signal_group(app, signal.SIGTERM)
+            try:
+                app.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                AppWindow.signal_group(app, signal.SIGKILL)
+                app.wait()
+
 
 class Broker(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
-    slots = threading.BoundedSemaphore(MAX_WINDOWS + 4)
+    slots = threading.BoundedSemaphore(MAX_WINDOWS + MAX_GPU_WINDOWS + 3)
 
     def process_request(self, request, address):
         if self.slots.acquire(blocking=False):
@@ -328,6 +393,7 @@ if __name__ == "__main__":
         token = re.search(r"(?:^| )ubuntuvm\.apps_token=([0-9a-f]{32})(?= |$)",
                           Path("/proc/cmdline").read_text().strip())
         if token:
-            with Broker(ADDRESS, Request) as broker:
+            with tempfile.TemporaryDirectory(prefix="ubuntuvm-app-broker-") as runtime, Broker(ADDRESS, Request) as broker:
                 broker.auth = f"UVAP1 {token[1]}\n".encode("ascii")
+                broker.gpu_input_lock = Path(runtime) / "input.lock"
                 broker.serve_forever()

@@ -6,6 +6,14 @@ COPY build-mediacodec-ffmpeg.sh mediacodec-ffmpeg.patch mediacodec-ffmpeg.inc.c 
 RUN sh /build/build-mediacodec-ffmpeg.sh /opt/ubuntuvm-ffmpeg \
     && sh /build/install-mediacodec-ffmpeg.sh /opt/ubuntuvm-ffmpeg /out
 
+FROM ubuntu:24.04 AS window-stream
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends gcc libc6-dev libdrm-dev libx11-dev \
+        libxcomposite-dev libxdamage-dev libxext-dev libxrender-dev libxtst-dev libxcb-dri3-dev
+COPY window-stream.c /build/
+RUN gcc -std=gnu17 -O2 -Wall -Wextra -Werror -I/usr/include/libdrm /build/window-stream.c \
+    -lXcomposite -lXdamage -lXext -lXrender -lXtst -lX11 -lxcb-dri3 -lxcb -o /window-stream
+
 FROM ubuntu:24.04 AS guest
 
 COPY install-tigervnc.sh /build/install-tigervnc.sh
@@ -18,6 +26,7 @@ RUN apt-get update \
         gnome-shell-extension-appindicator gnome-shell-extension-desktop-icons-ng \
         gnome-shell-extension-ubuntu-dock gnome-shell-extension-ubuntu-tiling-assistant \
         at-spi2-core evolution-data-server gnome-control-center gnome-terminal ibus nautilus xdg-user-dirs \
+        libxcomposite1 libxdamage1 libxrender1 libxtst6 libxcb-dri3-0 \
     && sh /build/install-tigervnc.sh \
     && rm /build/install-tigervnc.sh \
     && rm -rf /var/lib/apt/lists/*
@@ -31,6 +40,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=media /out/ /
+COPY --from=window-stream /window-stream /usr/local/libexec/ubuntuvm/window-stream
 COPY files/ /
 RUN if ! id ubuntu >/dev/null 2>&1; then useradd --uid 1000 --create-home ubuntu; fi \
     && usermod --shell /bin/bash --password '*' --append --groups render ubuntu \

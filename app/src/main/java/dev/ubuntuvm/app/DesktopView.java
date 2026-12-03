@@ -103,7 +103,7 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
 
     void connect(RfbSession.Connector connector, Runnable frameReady, Runnable failed) {
         if (session != null) return;
-        RfbSession opening = new RfbSession(sharedDisplay, false);
+        RfbSession opening = new RfbSession(false);
         attachSession(opening, frameReady, failed);
         opening.start(connector);
     }
@@ -112,6 +112,7 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
         this.session = session;
         appWindow = session.resizesWindow();
         if (appWindow) resizeDisplay.run();
+        sharedDisplay.onHardwareReady(session::refreshWindow);
         session.setListener(new RfbSession.Listener() {
             @Override
             public void redraw() {
@@ -143,7 +144,8 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
             public void sharedModeChanged(SharedFramebufferView.Mode mode) {
                 sharedDisplay.show(mode);
             }
-        });
+        }, sharedDisplay);
+        session.refreshWindow();
         invalidate();
     }
 
@@ -191,7 +193,8 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
         removeCallbacks(resizeDisplay);
         releaseInput();
         mouseDeviceId = NO_MOUSE;
-        if (session != null) session.setListener(null);
+        if (session != null) session.setListener(null, null);
+        sharedDisplay.onHardwareReady(null);
         session = null;
         appWindow = false;
         sharedDisplay.show(null);

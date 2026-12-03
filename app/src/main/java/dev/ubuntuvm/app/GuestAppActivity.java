@@ -48,7 +48,7 @@ public final class GuestAppActivity extends Activity {
     private static final class AppWindow implements AutoCloseable {
         final VmService.Connection vm;
         final GuestApps.Window brokerWindow;
-        final RfbSession session = new RfbSession(null, true);
+        final RfbSession session = new RfbSession(true);
 
         AppWindow(VmService.Connection vm, GuestApps.Window brokerWindow) {
             this.vm = vm;
@@ -175,7 +175,9 @@ public final class GuestAppActivity extends Activity {
     }
 
     private void updateClipboardFocus() {
-        if (vm != null) vm.setClipboardFocused(this, resumed && hasWindowFocus());
+        boolean focused = resumed && hasWindowFocus();
+        if (vm != null) vm.setClipboardFocused(this, focused);
+        if (window != null) window.session.setWindowFocused(focused);
     }
 
     @Override
@@ -232,7 +234,8 @@ public final class GuestAppActivity extends Activity {
         AppWindow opening = new AppWindow(vm, apps.new Window(appId, size.width(), size.height()));
         window = opening;
         attachWindow();
-        opening.session.start(opening.brokerWindow::connect);
+        updateClipboardFocus();
+        opening.session.start(opening.brokerWindow);
     }
 
     private void attachWindow() {

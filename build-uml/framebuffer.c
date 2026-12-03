@@ -7,6 +7,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <jni.h>
+#include <poll.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -232,6 +233,34 @@ Java_dev_ubuntuvm_app_SharedFramebuffer_receiveHardware(JNIEnv *env, jclass type
     return desc.width == ntohl(frame[0]) && desc.height == ntohl(frame[1]) &&
            desc.layers == 1 && desc.format == AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM &&
            (desc.usage & usage) == usage ? 1 : 2;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_dev_ubuntuvm_app_SharedFramebuffer_waitForCopy(JNIEnv *env, jclass type, jlong address)
+{
+    (void)env;
+    (void)type;
+    HardwareDisplay *display = (void *)(uintptr_t)address;
+    struct pollfd fence = { .fd = display->acquire_fence, .events = POLLIN };
+    int ready;
+    do {
+        ready = poll(&fence, 1, 2000);
+    } while (ready < 0 && errno == EINTR);
+    return ready == 1 && (fence.revents & POLLIN);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_dev_ubuntuvm_app_SharedFramebuffer_discardHardware(JNIEnv *env, jclass type, jlong address)
+{
+    (void)env;
+    (void)type;
+    HardwareDisplay *display = (void *)(uintptr_t)address;
+    uint32_t message[] = {
+        htonl(UML_DISPLAY_RELEASE), htonl(display->generation), htonl(display->slot),
+    };
+    close(display->acquire_fence);
+    display->acquire_fence = -1;
+    return uml_display_send(display->socket, message, sizeof(message), -1) == sizeof(message);
 }
 
 JNIEXPORT jboolean JNICALL

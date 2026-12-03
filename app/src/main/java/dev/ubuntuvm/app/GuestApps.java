@@ -128,6 +128,19 @@ final class GuestApps {
             if (channel != RfbSession.DesktopChannel.INPUT) {
                 throw new IOException("Unexpected Ubuntu app display channel.");
             }
+            return connect("OPEN");
+        }
+
+        LocalSocket connectGpu() throws IOException {
+            return connect("OPEN_GPU");
+        }
+
+        LocalSocket connectWindowFrames() throws IOException {
+            return GuestRuntime.connect(new File(path.getParentFile(), "window.sock"),
+                    LocalSocket.SOCKET_SEQPACKET);
+        }
+
+        private LocalSocket connect(String operation) throws IOException {
             LocalSocket opening = GuestRuntime.connect(path);
             boolean opened = false;
             try {
@@ -136,8 +149,7 @@ final class GuestApps {
                     socket = opening;
                 }
                 opening.setSoTimeout(40_000);
-                String command = "OPEN " + width + " " + height + " " + applicationId;
-                // RfbSession reads the rest of this stream from the same socket.
+                String command = operation + " " + width + " " + height + " " + applicationId;
                 DataInputStream input = new DataInputStream(request(opening, command));
                 if (input.readUnsignedByte() != 0) {
                     throw new IOException("Ubuntu declined the app window request.");

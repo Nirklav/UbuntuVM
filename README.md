@@ -74,11 +74,13 @@ To pin an app icon, tap **+** next to an app in **Ubuntu apps** and confirm in y
 
 UbuntuVM uses its own icon when the guest cannot supply an app icon. For an existing disk with app windows already enabled, update `app-windows.py` and install the GTK introspection package using the instructions below to get the Ubuntu app icons.
 
-The guest service reads the desktop entries visible to the Ubuntu user through GIO. It includes entries with an `Exec` command so that the separate X11 session can start them. An app still needs to support running in that session.
+The guest service reads the desktop entries visible to the Ubuntu user through GIO. It includes entries with an `Exec` command so it can launch them in X11.
 
-To resize a floating window in One UI, drag its outer edge. Drag the handle at the top to move it. UbuntuVM adjusts the Linux application's available space to match the Android window.
+To resize a floating window in One UI, drag its outer edge. Drag the handle at the top to move it. UbuntuVM requests the new size from the guest. The X11 desktop and the application's size hints can limit its dimensions.
 
-Each task launches a new X11 session for that app and its dialogs. It uses TigerVNC software rendering and shares your Ubuntu files. Firefox uses a separate profile at `~/.mozilla/firefox/ubuntuvm-window`. Use **Quit Ubuntu app** from the window's controls or quit through the Linux app to give it a chance to save its work.
+On a new guest disk with VirGL and Android hardware buffers, up to three apps can stream from the GNOME X11 desktop into separate Android windows at the same time. Each stream has its own buffer pool and shares the desktop's X11 session and clipboard. Dialogs and menus are composed within each application window's bounds. Older guest disks, apps opened while all hardware slots are occupied, and apps that cannot start a hardware stream use a separate X11 session with TigerVNC and Openbox. Reopen an app to try hardware streaming when a slot becomes free. Firefox uses a separate profile at `~/.mozilla/firefox/ubuntuvm-window`. Use **Quit Ubuntu app** from the window's controls or quit through the Linux app to give it a chance to save its work.
+
+Updating the APK preserves the existing guest disk. Three hardware streams require the updated guest window broker and helper included in the new disk image.
 
 New UbuntuVM disks include the window service. To enable it on your existing Ubuntu 24.04 disk, copy [app-windows.py](build-ubuntu/files/usr/local/libexec/ubuntuvm/app-windows.py) and [ubuntuvm-app-windows.service](build-ubuntu/files/etc/systemd/system/ubuntuvm-app-windows.service) into Ubuntu, and run the following from the directory where you saved them. Use the updated UbuntuVM APK and restart Ubuntu if you installed the service while running an earlier APK.
 

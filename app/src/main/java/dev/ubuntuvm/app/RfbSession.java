@@ -28,7 +28,7 @@ final class RfbSession implements AutoCloseable {
     private final RfbInputQueue inputEvents = new RfbInputQueue();
     private final RfbClipboard clipboard = new RfbClipboard(inputEvents);
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final SharedFramebufferView sharedDisplay;
+    private volatile SharedFramebufferView sharedDisplay;
     private final boolean resizeWindow;
     private volatile Listener listener;
     // These events are recorded on the main thread, even between view attachments.
@@ -36,6 +36,9 @@ final class RfbSession implements AutoCloseable {
     private boolean cursorKnown;
     private boolean ready;
     private boolean disconnected;
+    private SharedFramebufferView.Mode sharedMode;
+    private volatile boolean gpuWindow;
+    private boolean windowFocused;
     private volatile LocalSocket socket;
     private volatile LocalSocket framebufferSocket;
     private volatile boolean inputReady;
@@ -48,8 +51,7 @@ final class RfbSession implements AutoCloseable {
     private Screen resizeScreen;
     private Size refusedSize;
 
-    RfbSession(SharedFramebufferView sharedDisplay, boolean resizeWindow) {
-        this.sharedDisplay = sharedDisplay;
+    RfbSession(boolean resizeWindow) {
         this.resizeWindow = resizeWindow;
     }
 
@@ -81,9 +83,11 @@ final class RfbSession implements AutoCloseable {
     }
 
     // Attachment and event delivery other than redraw are confined to the main thread.
-    void setListener(Listener listener) {
+    void setListener(Listener listener, SharedFramebufferView view) {
+        sharedDisplay = view;
         this.listener = listener;
         if (listener == null) return;
+        if (sharedMode != null) listener.sharedModeChanged(sharedMode);
         if (cursorKnown) listener.cursorChanged(cursor);
         if (ready) listener.firstFrame();
         if (disconnected && this.listener == listener) listener.disconnected();
@@ -94,14 +98,35 @@ final class RfbSession implements AutoCloseable {
     }
 
     void start(Connector connector) {
-        new Thread(() -> read(connector), "Ubuntu desktop reader").start();
+        new Thread(() -> read(connector, null), "Ubuntu desktop reader").start();
+    }
+
+    void start(GuestApps.Window window) {
+        new Thread(() -> read(window::connect, window), "Ubuntu app reader").start();
     }
 
     RfbClipboard clipboard() {
         return clipboard;
     }
 
-    private void read(Connector connector) {
+    private void read(Connector connector, GuestApps.Window window) {
+        try {
+            if (window != null && readGpuWindow(window)) return;
+            readDesktop(connector);
+        } catch (IOException error) {
+            if (!closed) {
+                Log.w("UbuntuVM", "Desktop connection failed.", error);
+                main.post(() -> {
+                    disconnected = true;
+                    if (listener != null) listener.disconnected();
+                });
+            }
+        } finally {
+            close();
+        }
+    }
+
+    private void readDesktop(Connector connector) throws IOException {
         try (LocalSocket connection = connector.open(DesktopChannel.INPUT)) {
             socket = connection;
             if (closed) return;
@@ -124,16 +149,89 @@ final class RfbSession implements AutoCloseable {
             } else {
                 readFrames(connection, input, stream, desktop);
             }
-        } catch (IOException error) {
-            if (!closed) {
-                Log.w("UbuntuVM", "Desktop connection failed.", error);
-                main.post(() -> {
-                    disconnected = true;
-                    if (listener != null) listener.disconnected();
-                });
+        }
+    }
+
+    private boolean readGpuWindow(GuestApps.Window window) throws IOException {
+        boolean presented = false;
+        try (LocalSocket frames = window.connectWindowFrames()) {
+            framebufferSocket = frames;
+            if (closed) return true;
+            frames.setSoTimeout(5000);
+            try (SharedFramebuffer framebuffer = new SharedFramebuffer(frames, true);
+                 LocalSocket broker = window.connectGpu()) {
+                socket = broker;
+                if (closed) return true;
+                broker.setSoTimeout(5000);
+                DataInputStream input = new DataInputStream(new BufferedInputStream(broker.getInputStream()));
+                DataOutputStream output = new DataOutputStream(broker.getOutputStream());
+                int stream = input.readInt();
+                if (stream == 0) throw new IOException("Invalid VirGL window stream.");
+
+                SharedFramebufferView.Mode mode = null;
+                while (!closed) {
+                    int resource = input.readInt();
+                    int width = input.readUnsignedShort();
+                    int height = input.readUnsignedShort();
+                    checkDimensions(width, height);
+                    framebuffer.requestWindowFrame(stream, resource, width, height);
+                    SharedFramebuffer.Frame frame = framebuffer.receive();
+                    if (!frame.hardware() || !frame.usable()
+                            || frame.width() != width || frame.height() != height) {
+                        throw new IOException("Invalid VirGL window frame.");
+                    }
+                    framebuffer.waitForWindowCopy();
+                    var next = new SharedFramebufferView.Mode(true, width, height);
+                    if (!next.equals(mode)) {
+                        mode = next;
+                        showSharedMode(mode);
+                    }
+                    Surface surface = null;
+                    SharedFramebufferView view = sharedDisplay;
+                    if (view != null) surface = view.awaitWindowSurface(mode, !presented);
+                    if (closed) return true;
+                    if (surface == null) {
+                        if (!presented) throw new IOException("Android window surface unavailable.");
+                        framebuffer.discardWindowFrame();
+                    } else if (!framebuffer.present(surface, frame)) {
+                        if (!presented || surface.isValid()) {
+                            throw new IOException("Cannot present the VirGL window buffer.");
+                        }
+                        framebuffer.discardWindowFrame();
+                        surface = null;
+                    }
+                    framebuffer.acknowledge(false);
+                    synchronized (output) {
+                        output.writeByte(1); // The guest can draw into its source pixmap again.
+                    }
+                    if (surface == null) continue;
+                    synchronized (pixelsLock) {
+                        this.width = width;
+                        this.height = height;
+                    }
+                    if (!presented) {
+                        presented = true;
+                        broker.setSoTimeout(0);
+                        synchronized (this) {
+                            gpuWindow = true;
+                            startInput(output);
+                            sendResize();
+                            sendWindowFocus();
+                        }
+                        frameReady();
+                    }
+                    redraw();
+                }
+                return true;
             }
+        } catch (IOException | LinkageError error) {
+            if (closed) return true;
+            if (presented) throw new IOException("VirGL window disconnected.", error);
+            Log.i("UbuntuVM", "VirGL window unavailable. Opening a TigerVNC window. " + error);
+            return false;
         } finally {
-            close();
+            framebufferSocket = null;
+            if (!presented) showSharedMode(null);
         }
     }
 
@@ -154,7 +252,9 @@ final class RfbSession implements AutoCloseable {
                         showSharedMode(mode);
                     }
                     try {
-                        Surface surface = sharedDisplay.awaitSurface(mode);
+                        SharedFramebufferView view = sharedDisplay;
+                        if (view == null) throw new IOException("Android display surface detached.");
+                        Surface surface = view.awaitSurface(mode);
                         if (closed) return;
                         fallback = !framebuffer.present(surface, frame);
                     } catch (IOException error) {
@@ -246,6 +346,7 @@ final class RfbSession implements AutoCloseable {
 
     private void showSharedMode(SharedFramebufferView.Mode mode) {
         main.post(() -> {
+            sharedMode = mode;
             if (listener != null) listener.sharedModeChanged(mode);
         });
     }
@@ -384,6 +485,13 @@ final class RfbSession implements AutoCloseable {
 
     private void sendResize() {
         Size size = requestedSize;
+        if (gpuWindow) {
+            if (size != null && !size.equals(sentSize) && inputEvents.offer(output ->
+                    RfbMessages.resizeDesktop(output, size.width(), size.height(), 0, 0))) {
+                sentSize = size;
+            }
+            return;
+        }
         Screen screen = resizeScreen;
         if (screen == null || size == null || sentSize != null || size.equals(serverSize) || size.equals(refusedSize)) {
             return;
@@ -394,8 +502,32 @@ final class RfbSession implements AutoCloseable {
         }
     }
 
+    synchronized void setWindowFocused(boolean focused) {
+        if (focused == windowFocused) return;
+        windowFocused = focused;
+        sendWindowFocus();
+    }
+
+    private void sendWindowFocus() {
+        if (gpuWindow) {
+            boolean focused = windowFocused;
+            inputEvents.offer(output -> {
+                output.writeByte(2);
+                output.writeBoolean(focused);
+            });
+        }
+    }
+
+    void refreshWindow() {
+        if (gpuWindow) inputEvents.offer(output -> output.writeByte(3));
+    }
+
     void closeApp() {
         if (!resizeWindow || !inputReady) return;
+        if (gpuWindow) {
+            inputEvents.offer(output -> output.writeByte(7));
+            return;
+        }
         inputEvents.offer(output -> {
             RfbMessages.key(output, 0xffe9, true); // Left Alt
             RfbMessages.stroke(output, 0xffc1); // F4

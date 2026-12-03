@@ -19,6 +19,7 @@ import java.util.Arrays;
 final class SharedFramebuffer implements AutoCloseable {
     private static final byte[] VERSION = "UFB1".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] HARDWARE_VERSION = "UFB2".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] WINDOW_VERSION = "UFW1".getBytes(StandardCharsets.US_ASCII);
     private static final int HARDWARE_FRAME = -1;
     private static final int CURSOR_SIZE = 64;
     private final InputStream input;
@@ -32,12 +33,25 @@ final class SharedFramebuffer implements AutoCloseable {
     }
 
     SharedFramebuffer(LocalSocket socket) throws IOException {
+        this(socket, false);
+    }
+
+    SharedFramebuffer(LocalSocket socket, boolean window) throws IOException {
         input = socket.getInputStream();
         output = socket.getOutputStream();
         byte[] version = new byte[VERSION.length];
         int count = input.read(version);
         FileDescriptor[] descriptors = socket.getAncillaryFileDescriptors();
         try {
+            if (window) {
+                if (count != version.length || !Arrays.equals(version, WINDOW_VERSION)
+                        || descriptors != null) {
+                    throw new IOException("Invalid VirGL window handshake.");
+                }
+                memory = 0;
+                hardware = openHardware(socket);
+                return;
+            }
             boolean supportsHardware = Arrays.equals(version, HARDWARE_VERSION);
             if (count != version.length || (!supportsHardware && !Arrays.equals(version, VERSION))
                     || descriptors == null || descriptors.length != 1) {
@@ -64,6 +78,19 @@ final class SharedFramebuffer implements AutoCloseable {
                 }
             }
         }
+    }
+
+    void requestWindowFrame(int stream, int resource, int width, int height) throws IOException {
+        output.write(ByteBuffer.allocate(5 * Integer.BYTES)
+                .putInt(4).putInt(stream).putInt(resource).putInt(width).putInt(height).array());
+    }
+
+    void waitForWindowCopy() throws IOException {
+        if (!waitForCopy(hardware)) throw new IOException("VirGL window copy did not finish.");
+    }
+
+    void discardWindowFrame() throws IOException {
+        if (!discardHardware(hardware)) throw new IOException("Cannot release the VirGL window buffer.");
     }
 
     private static long openHardware(LocalSocket socket) throws IOException {
@@ -140,7 +167,7 @@ final class SharedFramebuffer implements AutoCloseable {
     @Override
     public void close() {
         if (hardware != 0) closeHardware(hardware);
-        unmap(memory);
+        if (memory != 0) unmap(memory);
     }
 
     private static native long map(int fd);
@@ -150,6 +177,8 @@ final class SharedFramebuffer implements AutoCloseable {
                                           int x, int y, int w, int h);
     private static native long openHardware(int fd);
     private static native int receiveHardware(long address, byte[] header);
+    private static native boolean waitForCopy(long address);
+    private static native boolean discardHardware(long address);
     private static native boolean presentHardware(long address, Surface surface);
     private static native void disableHardware(long address);
     private static native void closeHardware(long address);

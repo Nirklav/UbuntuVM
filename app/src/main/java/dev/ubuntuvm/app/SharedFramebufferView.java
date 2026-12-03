@@ -28,6 +28,7 @@ final class SharedFramebufferView extends FrameLayout implements TextureView.Sur
     private Surface hardwareSurface;
     private int hardwareWidth, hardwareHeight;
     private Mode mode;
+    private Runnable hardwareReady;
 
     SharedFramebufferView(Context context) {
         super(context);
@@ -50,6 +51,7 @@ final class SharedFramebufferView extends FrameLayout implements TextureView.Sur
                     hardwareHeight = height;
                     surfaceLock.notifyAll();
                 }
+                if (hardwareReady != null) hardwareReady.run();
             }
 
             @Override
@@ -104,7 +106,13 @@ final class SharedFramebufferView extends FrameLayout implements TextureView.Sur
     }
 
     Surface awaitSurface(Mode requested) throws IOException {
-        long deadline = SystemClock.uptimeMillis() + 5000;
+        Surface surface = awaitWindowSurface(requested, true);
+        if (surface == null) throw new IOException("Android display surface unavailable.");
+        return surface;
+    }
+
+    Surface awaitWindowSurface(Mode requested, boolean firstFrame) throws IOException {
+        long deadline = SystemClock.uptimeMillis() + (firstFrame ? 5000 : 250);
         synchronized (surfaceLock) {
             while (true) {
                 Surface surface = requested.hardware() ? hardwareSurface : softwareSurface;
@@ -112,7 +120,7 @@ final class SharedFramebufferView extends FrameLayout implements TextureView.Sur
                         || (requested.width() == hardwareWidth && requested.height() == hardwareHeight);
                 if (ready && requested.equals(mode) && surface != null && surface.isValid()) return surface;
                 long remaining = deadline - SystemClock.uptimeMillis();
-                if (remaining <= 0) throw new IOException("Android display surface unavailable.");
+                if (remaining <= 0) return null;
                 try {
                     surfaceLock.wait(remaining);
                 } catch (InterruptedException interrupted) {
@@ -121,6 +129,10 @@ final class SharedFramebufferView extends FrameLayout implements TextureView.Sur
                 }
             }
         }
+    }
+
+    void onHardwareReady(Runnable listener) {
+        hardwareReady = listener;
     }
 
     @Override

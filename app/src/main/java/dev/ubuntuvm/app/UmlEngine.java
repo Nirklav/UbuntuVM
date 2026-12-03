@@ -42,7 +42,8 @@ final class UmlEngine implements AutoCloseable {
         Files.createDirectories(directory.toPath());
         File disk = GuestRuntime.prepareDisk(context, startup);
         startup.throwIfCancelled();
-        for (String path : List.of("desktop.sock", "apps.sock", "framebuffer.sock", "virtio-gpu.sock",
+        for (String path : List.of("desktop.sock", "apps.sock", "framebuffer.sock", "window.sock",
+                "virtio-gpu.sock",
                 "guest/mconsole", "guest/pid")) {
             Files.deleteIfExists(directory.toPath().resolve(path));
         }
