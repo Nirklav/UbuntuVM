@@ -413,8 +413,10 @@ uint32_t uml_virgl_set_scanout(VuGpu *gpu, const struct virtio_gpu_set_scanout *
     }
     UmlFramebuffer *fb = uml_gpu_framebuffer(gpu);
     const struct virtio_gpu_scanout *previous = &gpu->scanout[0];
-    if (fb->hardware && (previous->resource_id != request->resource_id ||
-                         previous->x != rect->x || previous->y != rect->y)) {
+    /* Wait for a flush before publishing a deferred frame from the new scanout. */
+    if ((fb->hardware || fb->client < 0 || fb->readback_needed) &&
+        (previous->resource_id != request->resource_id ||
+         previous->x != rect->x || previous->y != rect->y)) {
         fb->has_frame = false;
         fb->readback_needed = false;
         fb->dirty = (pixman_box32_t) { 0 };
@@ -454,12 +456,13 @@ uint32_t uml_virgl_flush(VuGpu *gpu, const struct virtio_gpu_resource_flush *req
     }
     uint32_t width = right - x, height = bottom - y;
     UmlFramebuffer *fb = uml_gpu_framebuffer(gpu);
-    if (fb->hardware) {
+    /* The texture remains available for the next connected client. */
+    if (fb->client < 0 || fb->hardware) {
         fb->readback_needed = true;
         uml_gpu_display_update(gpu, x - scanout->x, y - scanout->y, width, height);
         return 0;
     }
-    if (fb->readback_needed) {
+    if (fb->readback_needed || !fb->has_frame) {
         x = scanout->x;
         y = scanout->y;
         right = x + scanout->width;
