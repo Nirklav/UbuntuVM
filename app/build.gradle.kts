@@ -6,9 +6,8 @@ val includeVm = providers.gradleProperty("withVm").orNull == "true" ||
     providers.gradleProperty("withUml").orNull == "true"
 val windowProbe = providers.gradleProperty("windowProbe").orNull == "true"
 check(!windowProbe || includeVm) { "Build the window probe with -PwithVm=true." }
-val ubuntuRuntime = rootProject.layout.buildDirectory.dir(
-    if (windowProbe) "ubuntu-runtime/window-probe" else "ubuntu-runtime",
-)
+val ubuntuRuntime = rootProject.layout.buildDirectory.dir("ubuntu-runtime")
+val ubuntuImage = if (windowProbe) ubuntuRuntime.map { it.dir("window-probe") } else ubuntuRuntime
 val androidBackends = rootProject.layout.buildDirectory.dir("qemu-android")
 val umlRuntime = rootProject.layout.buildDirectory.dir("uml-desktop")
 val nativeRuntime = listOf(
@@ -22,12 +21,19 @@ val stagedAssets = layout.buildDirectory.dir("generated/ubuntuAssets")
 val stagedNative = layout.buildDirectory.dir("generated/umlJniLibs")
 val diskFileName = "system.img.gz"
 val diskAssetName = "system.imgz"
+val integrationFileName = "integration.cpio.gz"
+val integrationAssetName = "integration.cpioz"
 val stageUbuntuAssets = tasks.register<Sync>("stageUbuntuAssets") {
-    from(ubuntuRuntime) {
+    from(ubuntuImage) {
         include(diskFileName)
         into("runtime")
         // Android's asset merger expands .gz files during packaging.
         rename { diskAssetName }
+    }
+    from(ubuntuRuntime) {
+        include(integrationFileName)
+        into("runtime")
+        rename { integrationAssetName }
     }
     into(stagedAssets)
 }
@@ -51,8 +57,8 @@ android {
         applicationId = "dev.ubuntuvm.app"
         minSdk = 30
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
     }
 
     if (windowProbe) {
@@ -65,7 +71,7 @@ android {
     }
 
     packaging.jniLibs.useLegacyPackaging = true
-    androidResources.noCompress += "imgz"
+    androidResources.noCompress += listOf("imgz", "cpioz")
 
     if (includeVm) {
         defaultConfig.ndk.abiFilters += "arm64-v8a"
@@ -88,7 +94,10 @@ if (windowProbe) {
 if (includeVm) {
     val checkVmFiles = tasks.register("checkVmFiles") {
         doLast {
-            val requiredFiles = listOf(ubuntuRuntime.get().file(diskFileName).asFile) +
+            val requiredFiles = listOf(
+                ubuntuImage.get().file(diskFileName).asFile,
+                ubuntuRuntime.get().file(integrationFileName).asFile,
+            ) +
                 nativeRuntime.flatMap { (directory, libraries) ->
                     val abi = directory.get().dir("arm64-v8a")
                     libraries.map { abi.file(it).asFile }

@@ -6,12 +6,15 @@ import android.util.Log;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 
 final class UmlEngine implements AutoCloseable {
+    private static final String INTEGRATION_IMAGE = "integration.cpio.gz";
     private final Context context;
     private final File directory;
     private final String appsToken = UUID.randomUUID().toString().replace("-", "");
@@ -41,6 +44,7 @@ final class UmlEngine implements AutoCloseable {
 
         Files.createDirectories(directory.toPath());
         File disk = GuestRuntime.prepareDisk(context, startup);
+        stageIntegration(startup);
         startup.throwIfCancelled();
         for (String path : List.of("desktop.sock", "apps.sock", "framebuffer.sock", "window.sock",
                 "virtio-gpu.sock",
@@ -52,7 +56,8 @@ final class UmlEngine implements AutoCloseable {
                 launcher.getAbsolutePath(), program.getAbsolutePath(), router.getAbsolutePath(),
                 graphics.getAbsolutePath(), kernel.getAbsolutePath(),
                 "stub_exe=" + stub.getAbsolutePath(), "mem=4096M", "ncpus=4", "ubd0=" + disk.getAbsolutePath(),
-                "root=/dev/ubda", "rw", "seccomp=auto", "con=null", "con0=null,fd:1",
+                "root=/dev/ubda", "rw", "initrd=" + INTEGRATION_IMAGE, "rdinit=/init",
+                "seccomp=auto", "con=null", "con0=null,fd:1",
                 "uml_dir=" + directory.getAbsolutePath(), "umid=guest", "ubuntuvm.apps_token=" + appsToken));
         arguments.addAll(GuestRuntime.bootParameters(context));
         startup.throwIfCancelled();
@@ -68,6 +73,18 @@ final class UmlEngine implements AutoCloseable {
         builder.redirectErrorStream(true);
         supervisor = startup.launch(builder);
         return supervisor;
+    }
+
+    private void stageIntegration(GuestRuntime.StartupCancellation startup) throws IOException {
+        try (InputStream input = context.getAssets().open("runtime/integration.cpioz");
+             OutputStream output = Files.newOutputStream(directory.toPath().resolve(INTEGRATION_IMAGE))) {
+            byte[] buffer = new byte[64 * 1024];
+            int count;
+            while ((count = input.read(buffer)) != -1) {
+                startup.throwIfCancelled();
+                output.write(buffer, 0, count);
+            }
+        }
     }
 
     LocalSocket connectDesktop(RfbSession.DesktopChannel channel) throws IOException {
@@ -95,6 +112,11 @@ final class UmlEngine implements AutoCloseable {
         if (mediaCodec != null) {
             mediaCodec.close();
             mediaCodec = null;
+        }
+        try {
+            Files.deleteIfExists(directory.toPath().resolve(INTEGRATION_IMAGE));
+        } catch (IOException error) {
+            Log.w("UbuntuVM", "Could not remove the staged integration image", error);
         }
     }
 }

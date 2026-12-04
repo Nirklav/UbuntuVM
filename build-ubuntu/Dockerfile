@@ -21,14 +21,21 @@ RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         ca-certificates dbus-x11 dbus-user-session iproute2 libpam-systemd sudo systemd systemd-sysv udev \
         fonts-dejavu-core fonts-ubuntu util-linux \
-        x11-utils xauth xserver-xorg-core libgl1-mesa-dri libegl-mesa0 openbox wmctrl python3-gi gir1.2-gtk-3.0 \
+        x11-utils xauth xserver-xorg-core libgl1-mesa-dri libegl-mesa0 \
         ubuntu-session ubuntu-settings ubuntu-wallpapers yaru-theme-gtk yaru-theme-icon \
         gnome-shell-extension-appindicator gnome-shell-extension-desktop-icons-ng \
         gnome-shell-extension-ubuntu-dock gnome-shell-extension-ubuntu-tiling-assistant \
         at-spi2-core evolution-data-server gnome-control-center gnome-terminal ibus nautilus xdg-user-dirs \
-        libxcomposite1 libxdamage1 libxrender1 libxtst6 libxcb-dri3-0 \
     && sh /build/install-tigervnc.sh \
     && rm /build/install-tigervnc.sh \
+    && apt-get -o Dir::Etc::Parts=/dev/null install -y --download-only --no-install-recommends \
+        openbox wmctrl python3-gi gir1.2-gtk-3.0 libxcomposite1 libxdamage1 libxrender1 libxtst6 libxcb-dri3-0 \
+    && mkdir /integration-deps \
+    && find /var/cache/apt/archives -maxdepth 1 -name '*.deb' -exec cp -t /integration-deps {} + \
+    && mkdir /bootstrap \
+    && (cd /bootstrap && apt-get download busybox-static && dpkg-deb -x ./busybox-static_*.deb .) \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        openbox wmctrl python3-gi gir1.2-gtk-3.0 libxcomposite1 libxdamage1 libxrender1 libxtst6 libxcb-dri3-0 \
     && rm -rf /var/lib/apt/lists/*
 
 RUN apt-get update \
@@ -41,21 +48,31 @@ RUN apt-get update \
 
 COPY --from=media /out/ /
 COPY --from=window-stream /window-stream /usr/local/libexec/ubuntuvm/window-stream
-COPY files/ /
 RUN if ! id ubuntu >/dev/null 2>&1; then useradd --uid 1000 --create-home ubuntu; fi \
     && usermod --shell /bin/bash --password '*' --append --groups render ubuntu \
     && printf 'ubuntu ALL=(ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/ubuntuvm \
-    && chmod 0440 /etc/sudoers.d/ubuntuvm \
-    && chmod 0755 /usr/local/libexec/ubuntuvm/*.sh \
-    && chmod 0755 /usr/local/bin/firefox \
-    && chmod 0644 /etc/systemd/system/ubuntuvm-*.service \
-    && systemctl --root=/ enable ubuntuvm-network.service ubuntuvm-desktop.service ubuntuvm-app-windows.service
+    && chmod 0440 /etc/sudoers.d/ubuntuvm
+
+FROM --platform=$BUILDPLATFORM ubuntu:24.04 AS integration
+RUN apt-get update && apt-get install -y --no-install-recommends cpio
+COPY --from=guest /bootstrap/usr/bin/busybox /build/busybox
+COPY --from=guest /usr/local/libexec/ubuntuvm/window-stream /input/usr/local/libexec/ubuntuvm/window-stream
+COPY --from=guest /usr/lib/ubuntuvm-ffmpeg /input/usr/lib/ubuntuvm-ffmpeg
+COPY --from=guest /usr/share/doc/ubuntuvm-ffmpeg /input/usr/share/doc/ubuntuvm-ffmpeg
+COPY --from=guest /integration-deps /dependencies
+COPY files/ /build/files/
+COPY package-integration.sh integration-init.sh integration-install.sh integration-version /build/
+RUN sh /build/package-integration.sh /input /dependencies /build/busybox /out
+
+FROM guest AS configured-guest
+RUN --mount=from=integration,source=/out,target=/integration,ro \
+    dpkg -i /integration/ubuntuvm-guest-integration.deb && rm -r /integration-deps /bootstrap
 
 FROM --platform=$BUILDPLATFORM ubuntu:24.04 AS pack
 RUN apt-get update \
     && apt-get install -y --no-install-recommends e2fsprogs \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=guest / /guest/
+COPY --from=configured-guest / /guest/
 RUN mkdir -p /out /guest/dev /guest/proc /guest/sys /guest/run /guest/tmp \
     && chmod 1777 /guest/tmp \
     && printf 'ubuntu-vm\n' > /guest/etc/hostname \
@@ -67,3 +84,4 @@ RUN mkdir -p /out /guest/dev /guest/proc /guest/sys /guest/run /guest/tmp \
 
 FROM scratch AS artifact
 COPY --from=pack /out/ /
+COPY --from=integration /out/integration.cpio.gz /integration.cpio.gz

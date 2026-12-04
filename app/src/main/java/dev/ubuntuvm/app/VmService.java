@@ -13,6 +13,7 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.util.Log;
+import android.widget.Toast;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -31,6 +32,8 @@ public final class VmService extends Service {
     private static final String CHANNEL = "vm";
     private static final int NOTIFICATION = 1;
     private static final long BOOT_TIMEOUT_MS = 180_000;
+    private static final int STARTUP_LOG_LIMIT = 32_768;
+    private static final String INTEGRATION_MARKER = "UbuntuVM integration ";
     private static final long CLIPBOARD_RECONNECT_MS = 2000;
     // Allow 15 seconds for mconsole, 120 seconds for guest shutdown, and process-group cleanup.
     private static final long SHUTDOWN_WAIT_SECONDS = 140;
@@ -40,6 +43,9 @@ public final class VmService extends Service {
     // The local binder and state publication use the main thread.
     private final Map<Consumer<State>, State> observers = new LinkedHashMap<>();
     private State state = new State(Phase.IDLE, "");
+    private String startupLog = "";
+    private String integrationStatus = "";
+    private boolean integrationFailed;
     private volatile Run active;
 
     public enum Phase { IDLE, STARTING, READY, STOPPING, ERROR }
@@ -107,6 +113,14 @@ public final class VmService extends Service {
                     ? run.engine.applications() : null;
         }
 
+        String startupLog() {
+            return startupLog;
+        }
+
+        String integrationStatus() {
+            return integrationStatus;
+        }
+
         void stopGuest() {
             if (active != null) requestStop(active, "");
         }
@@ -153,6 +167,9 @@ public final class VmService extends Service {
         if (active == null) {
             Run run = new Run(new UmlEngine(getApplicationContext()), new ClipboardSync(this, main));
             active = run;
+            startupLog = "";
+            integrationStatus = getString(R.string.vm_integration_unknown);
+            integrationFailed = false;
             publish(Phase.STARTING, getString(R.string.vm_preparing_disk));
             startForeground(NOTIFICATION, notification(R.string.vm_notification_starting));
             new Thread(() -> boot(run), "Ubuntu virtual machine").start();
@@ -176,6 +193,13 @@ public final class VmService extends Service {
         String failure = "";
         boolean ready = false;
         Process process = null;
+        StringBuilder log = new StringBuilder();
+        Runnable timeout = () -> {
+            if (active == run && state.phase() == Phase.STARTING) {
+                Log.w("UbuntuVM", "Ubuntu startup timed out. Last console line: " + run.console);
+                requestStop(run, getString(R.string.vm_boot_timeout));
+            }
+        };
         try {
             process = run.engine.start(run.startup);
             run.process.complete(process);
@@ -184,26 +208,37 @@ public final class VmService extends Service {
                     publish(Phase.STARTING, getString(R.string.vm_booting));
                 }
             });
-            main.postDelayed(() -> {
-                if (active == run && state.phase() == Phase.STARTING) {
-                    Log.w("UbuntuVM", "Ubuntu desktop startup timed out. Last console line: " + run.console);
-                    requestStop(run, getString(R.string.vm_boot_timeout));
-                }
-            }, BOOT_TIMEOUT_MS);
+            main.postDelayed(timeout, BOOT_TIMEOUT_MS);
             try (BufferedReader output = new BufferedReader(new InputStreamReader(
                     process.getInputStream(), StandardCharsets.UTF_8))) {
                 String line;
                 while ((line = output.readLine()) != null) {
                     if (!line.trim().isEmpty()) run.console = line;
                     if (line.contains("UML VirGL")) Log.i("UbuntuVM", line);
+                    if (!ready) {
+                        log.append(line).append('\n');
+                        if (log.length() > STARTUP_LOG_LIMIT) {
+                            log.delete(0, log.length() - STARTUP_LOG_LIMIT);
+                        }
+                        if (line.startsWith(INTEGRATION_MARKER)) {
+                            String event = line.substring(INTEGRATION_MARKER.length());
+                            main.post(() -> handleIntegrationEvent(run, event, timeout));
+                        }
+                    }
                     if (!ready && line.contains("Ready!")) {
                         ready = true;
+                        String bootLog = log.toString();
                         main.post(() -> {
                             if (active == run && !run.stopping) {
+                                main.removeCallbacks(timeout);
+                                startupLog = bootLog;
                                 getSystemService(NotificationManager.class)
                                         .notify(NOTIFICATION, notification(R.string.vm_notification_running));
                                 openClipboard(run);
                                 publish(Phase.READY, "");
+                                if (integrationFailed) {
+                                    Toast.makeText(this, integrationStatus, Toast.LENGTH_LONG).show();
+                                }
                             }
                         });
                     }
@@ -220,6 +255,7 @@ public final class VmService extends Service {
             run.process.completeExceptionally(error);
             failure = getString(error instanceof GuestRuntime.StartupException startup
                     ? startup.messageId : R.string.vm_start_failed);
+            log.append(failure).append('\n').append(error);
             Log.w("UbuntuVM", failure, error);
         } finally {
             if (process != null && process.isAlive()) {
@@ -232,8 +268,11 @@ public final class VmService extends Service {
             }
             run.engine.close();
             String detail = failure;
+            String bootLog = log.toString();
             main.post(() -> {
+                main.removeCallbacks(timeout);
                 if (active != run) return;
+                startupLog = bootLog;
                 if (run.stopping) {
                     run.stopFinished.thenAccept(shutdownDetail -> main.post(() -> {
                         String reason = run.stopReason;
@@ -246,6 +285,29 @@ public final class VmService extends Service {
                 }
             });
         }
+    }
+
+    private void handleIntegrationEvent(Run run, String event, Runnable timeout) {
+        if (active != run || run.stopping || state.phase() != Phase.STARTING) return;
+        if (event.startsWith("applying ")) {
+            publish(Phase.STARTING, getString(R.string.vm_integration_applying));
+        } else if (event.equals("desktop")) {
+            publish(Phase.STARTING, getString(R.string.vm_starting_desktop));
+        } else if (event.startsWith("installed ")) {
+            integrationStatus = getString(R.string.vm_integration_installed, event.substring(10));
+            return;
+        } else if (event.equals("failed") || event.equals("boot-failed")) {
+            integrationStatus = getString(R.string.vm_integration_failed);
+            integrationFailed = true;
+            return;
+        } else if (event.equals("unsupported")) {
+            integrationStatus = getString(R.string.vm_integration_unsupported);
+            return;
+        } else {
+            return;
+        }
+        main.removeCallbacks(timeout);
+        main.postDelayed(timeout, BOOT_TIMEOUT_MS);
     }
 
     private void complete(Run run, String detail) {

@@ -138,6 +138,15 @@ final class VmPanel extends Dialog {
         entries.addView(row, new LinearLayout.LayoutParams(-1, -2));
     }
 
+    void addInfo(CharSequence message) {
+        TextView text = new TextView(getContext());
+        text.setTextSize(14);
+        text.setTextColor(getContext().getColor(R.color.vm_panel_secondary));
+        text.setText(message);
+        text.setPadding(dp(12), dp(4), dp(12), dp(4));
+        entries.addView(text, new LinearLayout.LayoutParams(-1, -2));
+    }
+
     Runnable selectedAction() {
         return selectedAction;
     }

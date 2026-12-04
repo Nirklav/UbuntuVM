@@ -40,6 +40,7 @@ public class MainActivity extends Activity {
     private TextView status;
     private Button stateAction;
     private Button guestAppsAction;
+    private Button startupLogAction;
     private ImageButton controls;
     private VmPanel panel;
     private AlertDialog shutdownDialog;
@@ -161,6 +162,12 @@ public class MainActivity extends Activity {
         guestAppsAction.setTextColor(getColor(R.color.vm_accent));
         guestAppsAction.setOnClickListener(view -> startGuest(true));
         content.addView(guestAppsAction, new LinearLayout.LayoutParams(-2, -2));
+        startupLogAction = new Button(this, null, android.R.attr.borderlessButtonStyle);
+        startupLogAction.setAllCaps(false);
+        startupLogAction.setMinHeight(dp(48));
+        startupLogAction.setText(R.string.vm_startup_log);
+        startupLogAction.setOnClickListener(view -> showStartupLog());
+        content.addView(startupLogAction, new LinearLayout.LayoutParams(-2, -2));
         statePanel.addView(content);
         return statePanel;
     }
@@ -284,7 +291,10 @@ public class MainActivity extends Activity {
                 openPendingCatalog();
             }
             case STOPPING -> showStatus(getText(R.string.vm_stopping), 0, null);
-            case ERROR -> showLaunch(state.detail());
+            case ERROR -> {
+                showLaunch(state.detail());
+                showStartupLogAction();
+            }
         }
     }
 
@@ -306,6 +316,7 @@ public class MainActivity extends Activity {
                 if (shortcutBootRequested) {
                     showShortcutBootFailure(state.detail().isEmpty()
                             ? getText(R.string.vm_guest_app_boot_interrupted) : state.detail());
+                    showStartupLogAction();
                 } else {
                     showStatus(getText(R.string.vm_starting), 0, null);
                 }
@@ -362,6 +373,7 @@ public class MainActivity extends Activity {
         setKeyboardVisible(false);
         launchBrand.setVisibility(View.GONE);
         guestAppsAction.setVisibility(View.GONE);
+        startupLogAction.setVisibility(View.GONE);
         status.setText(text);
         status.setVisibility(text == null || text.length() == 0 ? View.GONE : View.VISIBLE);
         stateAction.setVisibility(action == null ? View.GONE : View.VISIBLE);
@@ -369,6 +381,26 @@ public class MainActivity extends Activity {
         if (action != null) stateAction.setText(actionLabel);
         statePanel.setVisibility(View.VISIBLE);
         statePanel.scrollTo(0, 0);
+    }
+
+    private void showStartupLogAction() {
+        if (vm != null && !vm.startupLog().isEmpty()) startupLogAction.setVisibility(View.VISIBLE);
+    }
+
+    private void showStartupLog() {
+        if (vm == null || vm.startupLog().isEmpty()) return;
+        TextView text = new TextView(this);
+        text.setText(vm.startupLog());
+        text.setTextIsSelectable(true);
+        text.setTypeface(Typeface.MONOSPACE);
+        text.setPadding(dp(24), dp(12), dp(24), dp(12));
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(text);
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.vm_startup_log)
+                .setView(scroll)
+                .setPositiveButton(android.R.string.ok, null)
+                .show();
     }
 
     private void startGuest(boolean openCatalog) {
@@ -423,6 +455,9 @@ public class MainActivity extends Activity {
             opened.addAction(R.string.vm_reconnect, this::openDesktop);
             opened.addAction(R.string.vm_minimize, () -> moveTaskToBack(true));
             opened.addAction(R.string.vm_shutdown_menu, this::confirmShutdown);
+            opened.addSection(R.string.vm_integration);
+            opened.addInfo(vm.integrationStatus());
+            if (!vm.startupLog().isEmpty()) opened.addAction(R.string.vm_startup_log, this::showStartupLog);
         } else {
             opened.addAction(R.string.vm_minimize, () -> moveTaskToBack(true));
             opened.addAction(R.string.vm_cancel_startup, () -> {
