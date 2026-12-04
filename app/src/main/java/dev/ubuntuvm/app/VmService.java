@@ -25,6 +25,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
@@ -39,6 +41,7 @@ public final class VmService extends Service {
     private static final long SHUTDOWN_WAIT_SECONDS = 140;
     private static final int UML_SHUTDOWN_TIMEOUT_EXIT = 124; // build-uml/supervisor.c
     private final Handler main = new Handler(Looper.getMainLooper());
+    private final ExecutorService displayRequests = Executors.newSingleThreadExecutor();
     private final Connection binder = new Connection();
     // The local binder and state publication use the main thread.
     private final Map<Consumer<State>, State> observers = new LinkedHashMap<>();
@@ -62,6 +65,8 @@ public final class VmService extends Service {
         volatile String console = "";
         RfbClipboardConnection clipboard;
         String stopReason = "";
+        // Accessed only by the display request worker.
+        GuestApps.DisplayMode defaultDisplayMode;
 
         Run(UmlEngine engine, ClipboardSync clipboardSync) {
             this.engine = engine;
@@ -113,6 +118,23 @@ public final class VmService extends Service {
                     ? run.engine.applications() : null;
         }
 
+        void loadDisplayModes(Consumer<GuestApps.DisplayState> callback) {
+            requestDisplay(run -> run.engine.applications().displayModes(), callback);
+        }
+
+        void applyDisplayMode(GuestApps.DisplayMode mode, Consumer<Boolean> callback) {
+            requestDisplay(run -> {
+                GuestApps apps = run.engine.applications();
+                if (run.defaultDisplayMode == null && mode != null) {
+                    run.defaultDisplayMode = apps.displayModes().current();
+                }
+                GuestApps.DisplayMode target = mode == null ? run.defaultDisplayMode : mode;
+                if (target != null) apps.setDisplayMode(target);
+                if (mode == null) run.defaultDisplayMode = null;
+                return true;
+            }, callback);
+        }
+
         String startupLog() {
             return startupLog;
         }
@@ -124,6 +146,32 @@ public final class VmService extends Service {
         void stopGuest() {
             if (active != null) requestStop(active, "");
         }
+    }
+
+    @FunctionalInterface
+    private interface DisplayRequest<T> {
+        T execute(Run run) throws IOException;
+    }
+
+    private <T> void requestDisplay(DisplayRequest<T> request, Consumer<T> callback) {
+        Run run = active;
+        if (run == null || run.stopping || state.phase() != Phase.READY) {
+            callback.accept(null);
+            return;
+        }
+        displayRequests.execute(() -> {
+            if (run != active || run.stopping) return;
+            T result = null;
+            try {
+                result = request.execute(run);
+            } catch (IOException error) {
+                Log.w("UbuntuVM", "Unable to configure the Ubuntu display", error);
+            }
+            T completed = result;
+            main.post(() -> {
+                if (run == active && !run.stopping && state.phase() == Phase.READY) callback.accept(completed);
+            });
+        });
     }
 
     private RfbSession.Connector connectorFor(Run run) {
@@ -180,6 +228,7 @@ public final class VmService extends Service {
     @Override
     public void onDestroy() {
         observers.clear();
+        displayRequests.shutdownNow();
         Run run = active;
         if (run != null) {
             run.closeClipboard();

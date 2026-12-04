@@ -66,6 +66,44 @@ def app_request(stack, root, token, command, timeout=40):
     return sock, stream
 
 
+def verify_display_profiles(root, token):
+    def display_modes():
+        with ExitStack() as stack:
+            _, stream = app_request(stack, root, token, "DISPLAY")
+            width, height, scale, count = struct.unpack("!4H", read_exact(stream, 8))
+            modes = [struct.unpack("!3H", read_exact(stream, 6)) for _ in range(count)]
+            return (width, height, scale), modes
+
+    def apply(mode):
+        with ExitStack() as stack:
+            app_request(stack, root, token, "DISPLAY {} {} {}".format(*mode))
+        assert display_modes()[0] == mode, mode
+
+    def verify_scanout(expected):
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            with ExitStack() as stack:
+                _, _, width, height, _ = connect_rfb(stack, root / "scanout.sock")
+            if (width, height) == expected:
+                return
+            time.sleep(0.25)
+        raise AssertionError(f"Expected scanout at {expected}, got {(width, height)}")
+
+    original, modes = display_modes()
+    resized = next(mode for mode in reversed(modes) if mode[:2] < original[:2] and mode[2] == original[2])
+    scaled = next(mode for mode in modes if mode[:2] == original[:2] and mode[2] != original[2])
+    try:
+        apply(resized)
+        verify_scanout(resized[:2])
+        apply(scaled)
+        verify_scanout(scaled[:2])
+    finally:
+        apply(original)
+    verify_scanout(original[:2])
+    print(f"Ubuntu reported {len(modes)} display modes. Applied {resized}, {scaled} and restored {original}.",
+          flush=True)
+
+
 def test_app_frames(sock, stream, size, incremental):
     sock.sendall(struct.pack("!BBHHHH", 3, incremental, 0, 0, *size))
     assert read_exact(stream, 1) == b"\0", "Expected an app frame"
@@ -275,7 +313,7 @@ def shut_down(path):
                         break
 
 
-def main(artifacts, screenshot, legacy, app_windows):
+def main(artifacts, screenshot, legacy, app_windows, display_profiles):
     with tempfile.TemporaryDirectory(prefix="ubuntuvm_") as location:
         root = Path(location)
         disk = root / "system.img"
@@ -294,7 +332,7 @@ def main(artifacts, screenshot, legacy, app_windows):
             boot_parameters += " ubuntuvm.display=virtio-gpu"
         token = secrets.token_hex(16)
         network = f"user,id=net,restrict=on,hostfwd=unix:{root / 'desktop.sock'}-:5900"
-        if app_windows:
+        if app_windows or display_profiles:
             boot_parameters += f" ubuntuvm.apps_token={token}"
             network += f",hostfwd=unix:{root / 'apps.sock'}-:5901"
         with log.open("wb") as output:
@@ -313,6 +351,8 @@ def main(artifacts, screenshot, legacy, app_windows):
             ], cwd=root, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT)
             try:
                 wait_for(log, b"Ready!", qemu, 240)
+                if display_profiles:
+                    verify_display_profiles(root, token)
                 if app_windows:
                     verify_app_windows(root, token)
                 else:
@@ -335,7 +375,8 @@ if __name__ == "__main__":
     parser.add_argument("screenshot", type=Path, nargs="?")
     parser.add_argument("--legacy", action="store_true", help="boot with the TigerVNC desktop")
     parser.add_argument("--app-windows", action="store_true", help="verify separate Ubuntu app displays")
+    parser.add_argument("--display-profiles", action="store_true", help="verify GNOME resolution and scale changes")
     options = parser.parse_args()
-    if options.legacy and options.app_windows:
-        parser.error("--app-windows requires the virtio-gpu desktop image")
-    main(options.artifacts.resolve(), options.screenshot, options.legacy, options.app_windows)
+    if options.legacy and (options.app_windows or options.display_profiles):
+        parser.error("--app-windows and --display-profiles require the virtio-gpu desktop image")
+    main(options.artifacts.resolve(), options.screenshot, options.legacy, options.app_windows, options.display_profiles)

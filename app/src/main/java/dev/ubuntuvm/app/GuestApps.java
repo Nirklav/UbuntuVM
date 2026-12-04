@@ -26,6 +26,14 @@ final class GuestApps {
 
     record Application(String id, String name) {}
 
+    record DisplayMode(int width, int height, int scale) {
+        static DisplayMode read(DataInputStream input) throws IOException {
+            return new DisplayMode(input.readUnsignedShort(), input.readUnsignedShort(), input.readUnsignedShort());
+        }
+    }
+
+    record DisplayState(DisplayMode current, List<DisplayMode> modes) {}
+
     private record SearchEntry(Application app, String nameKey, String idKey) {}
 
     static final class Catalog {
@@ -91,6 +99,33 @@ final class GuestApps {
             }
             return BitmapFactory.decodeByteArray(png, 0, length);
         }
+    }
+
+    DisplayState displayModes() throws IOException {
+        try (LocalSocket socket = GuestRuntime.connect(path)) {
+            DataInputStream input = displayRequest(socket, "DISPLAY");
+            DisplayMode current = DisplayMode.read(input);
+            int count = input.readUnsignedShort();
+            if (count == 0 || count > 512) throw new IOException("Invalid Ubuntu display mode count.");
+            List<DisplayMode> modes = new ArrayList<>(count);
+            for (int i = 0; i < count; i++) modes.add(DisplayMode.read(input));
+            if (!modes.contains(current)) throw new IOException("Invalid current Ubuntu display mode.");
+            return new DisplayState(current, List.copyOf(modes));
+        }
+    }
+
+    void setDisplayMode(DisplayMode mode) throws IOException {
+        try (LocalSocket socket = GuestRuntime.connect(path)) {
+            displayRequest(socket, "DISPLAY " + mode.width() + " " + mode.height() + " " + mode.scale());
+        }
+    }
+
+    private DataInputStream displayRequest(LocalSocket socket, String command) throws IOException {
+        // Applying a mode can require two Mutter calls and a scanout reconfiguration.
+        socket.setSoTimeout(35_000);
+        DataInputStream input = new DataInputStream(new BufferedInputStream(request(socket, command)));
+        if (input.readUnsignedByte() != 0) throw new IOException("Ubuntu declined the display request.");
+        return input;
     }
 
     private static String searchKey(String text) {

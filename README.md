@@ -47,9 +47,11 @@ On supported GNOME disks, the `ubuntu` user can also shut down from the GNOME sy
 
 With a mouse or trackpad, the pointer uses Ubuntu's cursor shape over the desktop and the Android cursor over the VM controls.
 
-The touchscreen works as a touchpad. Swipe with one finger to move the pointer relative to its current position. Tap to left-click, double-tap to double-click, or tap with two fingers to right-click. Swipe vertically with two fingers to scroll. To select text or drag an item, tap once, then touch again and move your finger while holding it down.
+In **Display profile**, set the Ubuntu resolution and interface scale offered by GNOME. UbuntuVM saves the settings for the current screen and restores them when you return to it. The cover screen, unfolded screen, and DeX or external display each have a profile. Choose **Guest default** to clear a saved profile.
 
-To type with the Android keyboard, select the text field in Ubuntu and choose **Show keyboard** in the VM controls. Choose **Hide keyboard** to restore the full desktop area.
+The touchscreen works as a touchpad by default. Swipe with one finger to move the pointer relative to its current position. Tap to left-click, double-tap to double-click, or tap with two fingers to right-click. Swipe vertically with two fingers to scroll. To select text or drag an item, tap once, then touch again and move your finger while holding it down. Choose **Use direct touch** in the controls to click and drag at the point you touch.
+
+The keyboard button at the bottom right toggles the Android keyboard. Choose **Show extra keys** in the controls for **Esc**, **Tab**, **Ctrl**, and **Alt**. Tap **Ctrl** or **Alt** again to release it. The input settings also apply in separate Ubuntu app windows.
 
 Copy and paste plain text normally between Android, the Ubuntu desktop, and separate Ubuntu app windows. UbuntuVM syncs Unicode and multiline text automatically. If you copy in another Android app, the text becomes available in Ubuntu as soon as an UbuntuVM window receives focus, because Android restricts background clipboard reads.
 
@@ -87,7 +89,7 @@ docker build -t ubuntuvm-host-qemu -f build-ubuntu/Dockerfile.smoke build-ubuntu
 docker run --rm --network none --mount "type=bind,source=$($PWD.Path),target=/src,readonly" ubuntuvm-host-qemu python3 /src/build-ubuntu/smoke.py /src/build/ubuntu-runtime
 ```
 
-The smoke test boots a temporary copy of the disk image, checks GNOME frames and the cursor from QEMU's virtio-gpu display, opens and closes the calendar with mouse and keyboard input, and shuts down the guest through QMP. Use `--legacy` to exercise the TigerVNC desktop path or `--app-windows` to verify separate app displays, resize, and keyboard-driven close. On a Linux build host with Python 3 and `qemu-system-aarch64`, run the test directly with `python3 build-ubuntu/smoke.py build/ubuntu-runtime`.
+The smoke test boots a temporary copy of the disk image, checks GNOME frames and the cursor from QEMU's virtio-gpu display, opens and closes the calendar with mouse and keyboard input, and shuts down the guest through QMP. Use `--legacy` to exercise the TigerVNC desktop path, `--app-windows` to verify separate app displays and resize, or `--display-profiles` to verify guest resolution and interface scale changes. On a Linux build host with Python 3 and `qemu-system-aarch64`, run the test directly with `python3 build-ubuntu/smoke.py build/ubuntu-runtime`.
 
 ## UML compatibility probe
 

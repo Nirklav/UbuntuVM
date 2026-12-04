@@ -32,6 +32,10 @@ GPU_STREAMS = set()
 WINDOW_STREAM = Path("/usr/local/libexec/ubuntuvm/window-stream")
 LOCK = threading.Lock()
 ICON_LOCK = threading.Lock()
+DISPLAY_LOCK = threading.Lock()
+DISPLAY_CONFIG = "org.gnome.Mutter.DisplayConfig"
+DISPLAY_CONFIG_PATH = "/org/gnome/Mutter/DisplayConfig"
+DISPLAY_CALL_TIMEOUT_MS = 15_000
 APP_ID = re.compile(r"[^\x00-\x20\x7f/]{1,255}\.desktop\Z")
 
 
@@ -92,6 +96,60 @@ def launch_app(app_id):
     # Keep the private session bus alive for D-Bus-activated programs.
     while True:
         signal.pause()
+
+
+def desktop_display(selection):
+    address = f"unix:path=/run/user/{os.getuid()}/bus"
+    flags = Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION
+    bus = Gio.DBusConnection.new_for_address_sync(address, flags, None, None)
+    try:
+        return configure_display(bus, selection)
+    finally:
+        bus.close_sync(None)
+
+
+def configure_display(bus, selection):
+    def call(method, arguments=None):
+        return bus.call_sync(DISPLAY_CONFIG, DISPLAY_CONFIG_PATH, DISPLAY_CONFIG, method,
+                             arguments, None, Gio.DBusCallFlags.NO_AUTO_START, DISPLAY_CALL_TIMEOUT_MS, None)
+
+    serial, monitors, logical_monitors, properties = call("GetCurrentState").unpack()
+    if len(logical_monitors) != 1 or len(logical_monitors[0][5]) != 1:
+        raise RuntimeError("UbuntuVM display profiles require one active guest monitor")
+    x, y, scale, transform, primary, (active,), _ = logical_monitors[0]
+    _, modes, monitor_properties = next(monitor for monitor in monitors if monitor[0] == active)
+    choices = {}
+    current = None
+    for mode_id, width, height, rate, _, scales, mode_properties in modes:
+        if max(width, height) > 4096 or width * height > 3840 * 2160:
+            continue
+        is_current = mode_properties.get("is-current", False)
+        if is_current:
+            current = width, height, round(scale * 100)
+        priority = is_current, mode_properties.get("is-preferred", False), rate
+        for supported_scale in scales:
+            key = width, height, round(supported_scale * 100)
+            if key not in choices or priority > choices[key][0]:
+                choices[key] = priority, mode_id, supported_scale
+    if current not in choices or len(choices) > 512:
+        raise RuntimeError("Unsupported UbuntuVM desktop display modes")
+    if selection is None:
+        return struct.pack("!4H", *current, len(choices)) + b"".join(
+            struct.pack("!3H", *mode) for mode in sorted(choices))
+    if selection not in choices:
+        raise ValueError("Unsupported UbuntuVM display resolution or scale")
+    if selection != current:
+        _, mode_id, scale = choices[selection]
+        monitor_options = {}
+        if "is-underscanning" in monitor_properties:
+            monitor_options["enable_underscanning"] = GLib.Variant("b", monitor_properties["is-underscanning"])
+        options = {}
+        if properties.get("supports-changing-layout-mode", False) and "layout-mode" in properties:
+            options["layout-mode"] = GLib.Variant("u", properties["layout-mode"])
+        logical = [(x, y, scale, transform, primary, [(active[0], mode_id, monitor_options)])]
+        # Android stores the profiles. Keep Mutter's on-disk configuration independent.
+        call("ApplyMonitorsConfig", GLib.Variant("(uua(iiduba(ssa{sv}))a{sv})", (serial, 1, logical, options)))
+    return b""
 
 
 class AppWindow:
@@ -268,6 +326,8 @@ class Request(socketserver.BaseRequestHandler):
             elif command.startswith(b"ICON ") and command.endswith(b"\n"):
                 png = application_icon(command[5:-1].decode("utf-8"))
                 client.sendall(b"\x00" + struct.pack("!I", len(png)) + png if png else b"\x01")
+            elif command == b"DISPLAY\n" or command.startswith(b"DISPLAY ") and command.endswith(b"\n"):
+                self.display_profile(command.split()[1:])
             elif command.startswith(b"OPEN ") and command.endswith(b"\n"):
                 _, width, height, app_id = command[:-1].decode("utf-8").split(" ", 3)
                 self.open_window(int(width), int(height), app_id)
@@ -276,6 +336,19 @@ class Request(socketserver.BaseRequestHandler):
                 self.open_gpu_window(int(width), int(height), app_id)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             print(f"Application window request: {error}", file=sys.stderr, flush=True)
+
+    def display_profile(self, arguments):
+        try:
+            selection = None
+            if arguments:
+                width, height, scale = map(int, arguments)
+                selection = width, height, scale
+            with DISPLAY_LOCK:
+                result = desktop_display(selection)
+            self.request.sendall(b"\x00" + result)
+        except (GLib.Error, ValueError, RuntimeError, StopIteration) as error:
+            print(f"UbuntuVM display profile: {error}", file=sys.stderr, flush=True)
+            self.request.sendall(b"\x01")
 
     def open_window(self, width, height, app_id):
         if not (320 <= width <= 2560 and 240 <= height <= 1600) or app_id not in installed_apps():

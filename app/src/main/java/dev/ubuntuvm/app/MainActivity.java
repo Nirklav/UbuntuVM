@@ -10,6 +10,7 @@ import android.content.res.Configuration;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.hardware.display.DisplayManager;
 import android.os.Bundle;
 import android.os.IBinder;
 import android.view.Gravity;
@@ -26,6 +27,7 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.util.function.Consumer;
 
@@ -44,6 +46,10 @@ public class MainActivity extends Activity {
     private ImageButton controls;
     private VmPanel panel;
     private AlertDialog shutdownDialog;
+    private AlertDialog displaySettings;
+    private DisplayProfiles displayProfiles;
+    private DisplayProfiles.Screen displayProfile;
+    private DesktopKeyboard keyboard;
     private boolean bound;
     private boolean resumed;
     private boolean shortcutBootRequested;
@@ -60,6 +66,16 @@ public class MainActivity extends Activity {
     }
 
     private final Consumer<VmService.State> stateObserver = this::showState;
+    private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
+        @Override
+        public void onDisplayAdded(int id) { refreshDisplayProfile(); }
+
+        @Override
+        public void onDisplayRemoved(int id) { refreshDisplayProfile(); }
+
+        @Override
+        public void onDisplayChanged(int id) { refreshDisplayProfile(); }
+    };
     private final ServiceConnection connection = new ServiceConnection() {
         @Override
         public void onServiceConnected(ComponentName name, IBinder binder) {
@@ -96,6 +112,7 @@ public class MainActivity extends Activity {
         layout.setOnApplyWindowInsetsListener(DesktopView::applyWindowInsetsPadding);
 
         desktop = new DesktopView(this);
+        displayProfiles = new DisplayProfiles(this);
         layout.addView(desktop, new FrameLayout.LayoutParams(-1, -1));
         layout.addView(createStatePanel(), new FrameLayout.LayoutParams(-1, -1));
 
@@ -111,6 +128,7 @@ public class MainActivity extends Activity {
                 dp(48), dp(48), Gravity.END | Gravity.CENTER_VERTICAL);
         anchor.setMarginEnd(dp(12));
         layout.addView(controls, anchor);
+        keyboard = DesktopKeyboard.addTo(layout, desktop);
 
         setContentView(layout);
         showState(null);
@@ -183,6 +201,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
+        if (!pickingShortcut) getSystemService(DisplayManager.class).registerDisplayListener(displayListener, null);
         bound = bindService(new Intent(this, VmService.class), connection, BIND_AUTO_CREATE);
         if (!bound) showStatus(getText(R.string.vm_service_unavailable), 0, null);
     }
@@ -192,6 +211,7 @@ public class MainActivity extends Activity {
         super.onResume();
         resumed = true;
         updateClipboardFocus();
+        refreshDisplayProfile();
         if (pickingShortcut) advanceShortcutPicker();
         else openPendingCatalog();
     }
@@ -199,12 +219,14 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         resumed = false;
+        if (displaySettings != null) displaySettings.dismiss();
         updateClipboardFocus();
         super.onPause();
     }
 
     @Override
     protected void onStop() {
+        if (!pickingShortcut) getSystemService(DisplayManager.class).unregisterDisplayListener(displayListener);
         dismissPanel();
         if (shutdownDialog != null) shutdownDialog.dismiss();
         clearVmConnection();
@@ -229,12 +251,14 @@ public class MainActivity extends Activity {
             dismissPanel();
         }
         updateSystemBars();
+        refreshDisplayProfile();
     }
 
     @Override
     public void onConfigurationChanged(Configuration configuration) {
         super.onConfigurationChanged(configuration);
         if (panel != null) panel.updateWidth(this);
+        refreshDisplayProfile();
     }
 
     @Override
@@ -243,6 +267,7 @@ public class MainActivity extends Activity {
         updateClipboardFocus();
         if (hasFocus) {
             updateSystemBars();
+            refreshDisplayProfile();
         }
     }
 
@@ -276,6 +301,8 @@ public class MainActivity extends Activity {
         controls.setVisibility(active ? View.VISIBLE : View.GONE);
         updateSystemBars();
         if (phase != VmService.Phase.READY) {
+            displayProfile = null;
+            if (displaySettings != null) displaySettings.dismiss();
             desktop.disconnect();
         }
         if (state == null) {
@@ -370,7 +397,9 @@ public class MainActivity extends Activity {
     }
 
     private void showStatus(CharSequence text, int actionLabel, Runnable action) {
-        setKeyboardVisible(false);
+        WindowInsetsController controller = desktop.getWindowInsetsController();
+        if (controller != null) controller.hide(WindowInsets.Type.ime());
+        keyboard.setVisibility(View.GONE);
         launchBrand.setVisibility(View.GONE);
         guestAppsAction.setVisibility(View.GONE);
         startupLogAction.setVisibility(View.GONE);
@@ -416,9 +445,58 @@ public class MainActivity extends Activity {
         showStatus(getText(R.string.vm_connecting_desktop), 0, null);
         desktop.connect(vm.desktopConnector(), () -> {
             statePanel.setVisibility(View.GONE);
+            keyboard.setVisibility(View.VISIBLE);
             focusDesktop();
+            refreshDisplayProfile();
         }, () -> {
             showStatus(getText(R.string.vm_desktop_unavailable), R.string.vm_reconnect, this::openDesktop);
+        });
+    }
+
+    private void refreshDisplayProfile() {
+        if (pickingShortcut || !resumed || vm == null || phase != VmService.Phase.READY
+                || statePanel.getVisibility() != View.GONE) return;
+        DisplayProfiles.Screen screen = DisplayProfiles.screen(this);
+        if (displayProfile == screen) return;
+        displayProfile = screen;
+        if (displaySettings != null) displaySettings.dismiss();
+        applyDisplayProfile(screen, displayProfiles.load(screen));
+    }
+
+    private void applyDisplayProfile(DisplayProfiles.Screen screen, GuestApps.DisplayMode mode) {
+        vm.applyDisplayMode(mode, success -> {
+            if (success == null && resumed && displayProfile == screen) {
+                Toast.makeText(this, R.string.vm_display_apply_failed, Toast.LENGTH_LONG).show();
+            }
+        });
+    }
+
+    private void showDisplaySettings() {
+        if (displaySettings != null || vm == null || displayProfile == null) return;
+        DisplayProfiles.Screen screen = displayProfile;
+        AlertDialog loading = new AlertDialog.Builder(this).setTitle(screen.label)
+                .setMessage(R.string.vm_display_loading).setNegativeButton(R.string.cancel, null).show();
+        trackDisplaySettings(loading);
+        vm.loadDisplayModes(state -> {
+            if (displaySettings != loading || !loading.isShowing() || !resumed) return;
+            loading.dismiss();
+            if (state == null) {
+                Toast.makeText(this, R.string.vm_display_unavailable, Toast.LENGTH_LONG).show();
+                return;
+            }
+            trackDisplaySettings(displayProfiles.showEditor(this, screen, state, mode -> {
+                if (vm == null || displayProfile != screen) return;
+                displayProfiles.save(screen, mode);
+                applyDisplayProfile(screen, mode);
+            }));
+        });
+    }
+
+    private void trackDisplaySettings(AlertDialog dialog) {
+        displaySettings = dialog;
+        dialog.setOnDismissListener(ignored -> {
+            if (displaySettings == dialog) displaySettings = null;
+            focusDesktop();
         });
     }
 
@@ -440,10 +518,10 @@ public class MainActivity extends Activity {
         if (phase == VmService.Phase.READY) {
             opened.addCatalog(catalog);
             if (statePanel.getVisibility() == View.GONE) {
-                WindowInsets insets = desktop.getRootWindowInsets();
-                boolean keyboardVisible = insets != null && insets.isVisible(WindowInsets.Type.ime());
-                opened.addAction(keyboardVisible ? R.string.vm_hide_keyboard : R.string.vm_show_keyboard,
-                        () -> desktop.post(() -> setKeyboardVisible(!keyboardVisible)));
+                opened.addAction(keyboard.keyboardAction(), () -> desktop.post(keyboard::toggleKeyboard));
+                if (displayProfile != null) opened.addAction(R.string.vm_display_profiles, this::showDisplaySettings);
+                opened.addAction(keyboard.touchAction(), keyboard::toggleTouchMode);
+                opened.addAction(keyboard.extraKeysAction(), keyboard::toggleExtraKeys);
             }
             opened.addSection(R.string.vm_controls_session);
             if (!isInMultiWindowMode()) {
@@ -500,14 +578,7 @@ public class MainActivity extends Activity {
 
     private boolean focusDesktop() {
         return phase == VmService.Phase.READY && statePanel.getVisibility() == View.GONE
-                && panel == null && shutdownDialog == null && desktop.requestFocus();
-    }
-
-    private void setKeyboardVisible(boolean visible) {
-        WindowInsetsController controller = desktop.getWindowInsetsController();
-        if (controller == null) return;
-        if (!visible) controller.hide(WindowInsets.Type.ime());
-        else if (focusDesktop()) controller.show(WindowInsets.Type.ime());
+                && panel == null && shutdownDialog == null && displaySettings == null && desktop.requestFocus();
     }
 
     @Override

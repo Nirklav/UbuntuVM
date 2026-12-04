@@ -32,6 +32,7 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
     private final RectF image = new RectF();
     private final RectF cursorArea = new RectF();
     private final SparseIntArray heldKeys = new SparseIntArray();
+    private final SparseIntArray extraModifiers = new SparseIntArray();
     private final InputManager inputManager;
     private final TouchpadGesture touchpad;
     private final SharedFramebufferView sharedDisplay;
@@ -41,6 +42,9 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
     private float pointerX = 0.5f;
     private float pointerY = 0.5f;
     private boolean appWindow;
+    private boolean directTouch;
+    private int directPointer = -1;
+    private Runnable extraModifiersChanged = () -> {};
     private final Runnable resizeDisplay = () -> {
         if (session != null && getWidth() > 0 && getHeight() > 0) {
             session.requestSize(windowSize(getWidth(), getHeight()));
@@ -85,7 +89,7 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
     @Override
     protected void onDetachedFromWindow() {
         inputManager.unregisterInputDeviceListener(this);
-        touchpad.cancel();
+        releaseInput();
         mouseDeviceId = NO_MOUSE;
         super.onDetachedFromWindow();
     }
@@ -174,6 +178,48 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
         return session == current;
     }
 
+    void setDirectTouch(boolean direct) {
+        if (directTouch == direct) return;
+        touchpad.cancel();
+        releaseDirectTouch();
+        directTouch = direct;
+    }
+
+    void onExtraModifiersChanged(Runnable listener) {
+        extraModifiersChanged = listener;
+    }
+
+    boolean isExtraModifierActive(int code) {
+        return extraModifiers.indexOfKey(code) >= 0;
+    }
+
+    void toggleExtraModifier(int code, int keysym) {
+        if (session == null) return;
+        boolean pressed = !isExtraModifierActive(code);
+        if (pressed) extraModifiers.put(code, keysym);
+        else extraModifiers.delete(code);
+        if (heldKeys.indexOfKey(code) < 0) session.key(code, keysym, pressed, false);
+        extraModifiersChanged.run();
+    }
+
+    void clearExtraModifiers() {
+        if (extraModifiers.size() == 0) return;
+        if (session != null) {
+            for (int index = 0; index < extraModifiers.size(); index++) {
+                int code = extraModifiers.keyAt(index);
+                if (heldKeys.indexOfKey(code) < 0) session.key(code, extraModifiers.valueAt(index), false, false);
+            }
+        }
+        extraModifiers.clear();
+        extraModifiersChanged.run();
+    }
+
+    void pressExtraKey(int code, int keysym) {
+        if (session == null || heldKeys.indexOfKey(code) >= 0) return;
+        session.key(code, keysym, true, false);
+        session.key(code, keysym, false, false);
+    }
+
     @Override
     protected void onSizeChanged(int w, int h, int oldWidth, int oldHeight) {
         super.onSizeChanged(w, h, oldWidth, oldHeight);
@@ -250,7 +296,8 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
         if (event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)
                 && event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER) {
             useMouse(NO_MOUSE);
-            if (touchpad.onTouchEvent(event)) performClick();
+            if (directTouch) sendDirectTouch(event);
+            else if (touchpad.onTouchEvent(event)) performClick();
             return true;
         }
         int action = event.getActionMasked();
@@ -305,11 +352,46 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
 
     private void sendAbsolutePointer(MotionEvent event, int buttons, int wheel) {
         touchpad.cancel();
+        releaseDirectTouch();
         if (event.isFromSource(InputDevice.SOURCE_MOUSE) || event.isFromSource(InputDevice.SOURCE_TOUCHPAD)) {
             useMouse(event.getDeviceId());
         }
-        pointerX = clamp((event.getX() - image.left) / image.width());
-        pointerY = clamp((event.getY() - image.top) / image.height());
+        sendPointerAt(event.getX(), event.getY(), buttons, wheel);
+    }
+
+    private void sendDirectTouch(MotionEvent event) {
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_CANCEL) {
+            releaseDirectTouch();
+            return;
+        }
+        if (action == MotionEvent.ACTION_DOWN && image.contains(event.getX(), event.getY())) {
+            directPointer = event.getPointerId(0);
+        }
+        if (directPointer == -1) return;
+        int index = event.findPointerIndex(directPointer);
+        if (index < 0) {
+            releaseDirectTouch();
+            return;
+        }
+        boolean released = (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP)
+                && index == event.getActionIndex();
+        sendPointerAt(event.getX(index), event.getY(index), released ? 0 : 1, 0);
+        if (released) {
+            directPointer = -1;
+            if (action == MotionEvent.ACTION_UP) performClick();
+        }
+    }
+
+    private void releaseDirectTouch() {
+        if (directPointer == -1) return;
+        directPointer = -1;
+        if (session != null) session.pointer(pointerX, pointerY, 0, 0);
+    }
+
+    private void sendPointerAt(float x, float y, int buttons, int wheel) {
+        pointerX = clamp((x - image.left) / image.width());
+        pointerY = clamp((y - image.top) / image.height());
         session.pointer(pointerX, pointerY, buttons, wheel);
         if (mouseDeviceId == NO_MOUSE) postInvalidateOnAnimation();
     }
@@ -360,7 +442,7 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
             if (keysym == 0) return super.onKeyDown(code, event);
             heldKeys.put(code, keysym);
         }
-        session.key(code, keysym, true, repeat);
+        if (!isExtraModifierActive(code)) session.key(code, keysym, true, repeat);
         return true;
     }
 
@@ -369,7 +451,7 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
         int keysym = heldKeys.get(code, 0);
         if (session == null || keysym == 0) return super.onKeyUp(code, event);
         heldKeys.delete(code);
-        session.key(code, keysym, false, false);
+        if (!isExtraModifierActive(code)) session.key(code, keysym, false, false);
         return true;
     }
 
@@ -387,6 +469,8 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
 
     private void releaseInput() {
         touchpad.cancel();
+        releaseDirectTouch();
+        clearExtraModifiers();
         if (session != null) {
             if (appWindow && mouseDeviceId != NO_MOUSE) session.pointer(pointerX, pointerY, 0, 0);
             for (int index = 0; index < heldKeys.size(); index++) {

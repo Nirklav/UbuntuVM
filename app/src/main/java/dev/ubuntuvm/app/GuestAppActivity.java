@@ -15,8 +15,6 @@ import android.os.IBinder;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
-import android.view.WindowInsets;
-import android.view.inputmethod.InputMethodManager;
 import android.widget.FrameLayout;
 import android.widget.ImageButton;
 import android.widget.PopupMenu;
@@ -31,6 +29,7 @@ public final class GuestAppActivity extends Activity {
     private VmService.State vmState;
     private AppWindow window;
     private DesktopView display;
+    private DesktopKeyboard keyboard;
     private TextView status;
     private String appId;
     private boolean bound;
@@ -141,6 +140,7 @@ public final class GuestAppActivity extends Activity {
         int buttonSize = Math.round(48f * getResources().getDisplayMetrics().density);
         layout.addView(controls, new FrameLayout.LayoutParams(buttonSize, buttonSize,
                 Gravity.CENTER_VERTICAL | Gravity.END));
+        keyboard = DesktopKeyboard.addTo(layout, display);
         setContentView(layout);
         if (window != null) {
             display.setPointerPosition(retained.pointer());
@@ -243,6 +243,7 @@ public final class GuestAppActivity extends Activity {
         display.attachSession(window.session, () -> {
             displayed = true;
             status.setVisibility(View.GONE);
+            keyboard.setVisibility(View.VISIBLE);
             display.requestFocus();
         }, () -> {
             closeWindow();
@@ -312,16 +313,18 @@ public final class GuestAppActivity extends Activity {
             });
         }
         if (displayed) {
-            WindowInsets insets = display.getRootWindowInsets();
-            boolean keyboardVisible = insets != null && insets.isVisible(WindowInsets.Type.ime());
-            menu.getMenu().add(keyboardVisible ? R.string.vm_hide_keyboard : R.string.vm_show_keyboard)
-                    .setOnMenuItemClickListener(item -> {
-                        if (keyboardVisible) getWindow().getInsetsController().hide(WindowInsets.Type.ime());
-                        else if (display.requestFocus()) {
-                            display.post(() -> getSystemService(InputMethodManager.class).showSoftInput(display, 0));
-                        }
-                        return true;
-                    });
+            menu.getMenu().add(keyboard.keyboardAction()).setOnMenuItemClickListener(item -> {
+                display.post(keyboard::toggleKeyboard);
+                return true;
+            });
+            menu.getMenu().add(keyboard.touchAction()).setOnMenuItemClickListener(item -> {
+                keyboard.toggleTouchMode();
+                return true;
+            });
+            menu.getMenu().add(keyboard.extraKeysAction()).setOnMenuItemClickListener(item -> {
+                keyboard.toggleExtraKeys();
+                return true;
+            });
         }
         menu.getMenu().add(displayed ? R.string.vm_guest_app_quit : R.string.vm_guest_app_close)
                 .setOnMenuItemClickListener(item -> {
