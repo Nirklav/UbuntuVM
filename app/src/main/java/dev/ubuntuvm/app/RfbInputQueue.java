@@ -41,15 +41,17 @@ final class RfbInputQueue implements AutoCloseable {
 
     private static final class Text implements Message {
         private final String value;
+        private final boolean gpuWindow;
         private int offset;
 
-        Text(String value) {
+        Text(String value, boolean gpuWindow) {
             this.value = value;
+            this.gpuWindow = gpuWindow;
         }
 
         @Override
         public void write(DataOutputStream output) throws IOException {
-            offset = RfbMessages.typeText(output, value, offset, TEXT_CHUNK_SIZE);
+            offset = RfbMessages.typeText(output, value, offset, TEXT_CHUNK_SIZE, gpuWindow);
         }
 
         @Override
@@ -93,10 +95,10 @@ final class RfbInputQueue implements AutoCloseable {
         enqueue(new Pointer(x, y, nextButtons, wheel, false));
     }
 
-    synchronized boolean typeText(CharSequence value) {
+    synchronized boolean typeText(CharSequence value, boolean gpuWindow) {
         if (value.length() == 0) return true;
         if (closed || value.length() > MAX_PENDING_TEXT - pendingTextLength || !makeRoom(1)) return false;
-        Text text = new Text(value.toString());
+        Text text = new Text(value.toString(), gpuWindow);
         pendingTextLength += text.value.length();
         enqueue(text);
         return true;

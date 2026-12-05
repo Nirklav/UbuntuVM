@@ -6,17 +6,19 @@ cd /run/ubuntuvm-update
 
 # The integration targets the UbuntuVM Noble GNOME configuration.
 . /etc/os-release
+installed=$(dpkg-query -W -f='${Version} ${db:Status-Status}' ubuntuvm-guest-integration 2>/dev/null || :)
 if [ "${ID:-}" != ubuntu ] || [ "${VERSION_ID:-}" != 24.04 ] ||
     [ "$(dpkg --print-architecture)" != arm64 ] || [ ! -x /usr/bin/gnome-session ] ||
     [ ! -f /usr/share/gnome-session/sessions/ubuntu.session ] ||
-    [ ! -f /etc/systemd/system/ubuntuvm-desktop.service ] ||
+    { [ -z "$installed" ] && [ ! -f /usr/lib/systemd/system/ubuntuvm-desktop.service ] &&
+        [ ! -f /etc/systemd/system/ubuntuvm-desktop.service ] &&
+        [ ! -L /etc/systemd/system/ubuntuvm-desktop.service ]; } ||
     ! getent passwd ubuntu >/dev/null; then
     echo 'UbuntuVM integration unsupported'
     exit 0
 fi
 
 version=$(cat version)
-installed=$(dpkg-query -W -f='${Version} ${db:Status-Status}' ubuntuvm-guest-integration 2>/dev/null || :)
 if [ "${installed#* }" = installed ] && dpkg --compare-versions "${installed%% *}" ge "$version"; then
     printf 'UbuntuVM integration installed %s\n' "${installed%% *}"
     exit 0

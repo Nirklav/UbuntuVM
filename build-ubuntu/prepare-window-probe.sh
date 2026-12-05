@@ -4,25 +4,28 @@ set -eu
 
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 runtime=$repo/build/ubuntu-runtime
+output=$runtime/window-probe
+exec 9>"$runtime/.runtime.lock"
+flock 9
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+publish=
+cleanup() {
+    if [ -n "$publish" ]; then rm -rf -- "$publish"; fi
+    rm -rf -- "$work"
+}
+trap cleanup EXIT
 cd "$work"
 
-apt-get download libxcb1-dev libxcb-dri3-dev libxcb-xfixes0-dev \
-    libxcb-shape0-dev libxcb-render0-dev libdrm-dev
-composite=libxcb-composite0-dev_1.15-1ubuntu2_arm64.deb
-curl -fsSL "https://ports.ubuntu.com/ubuntu-ports/pool/main/libx/libxcb/$composite" -o "$composite"
-echo "be3fc60793899b7e3ca151e9c9cda7b8284a106ca2c13a61ec29541e1aebfc87  $composite" | sha256sum -c -
-for package in ./*.deb; do dpkg-deb -x "$package" headers; done
-gzip -dc "$runtime/system.img.gz" > system.img
-mkdir libs
-debugfs -R 'rdump /usr/lib/aarch64-linux-gnu libs' system.img
-libraries=$work/libs/aarch64-linux-gnu
-compiler=${CC:-aarch64-linux-gnu-gcc}
-"$compiler" -std=gnu17 -O2 -Wall -Wextra -Werror -Iheaders/usr/include -Iheaders/usr/include/libdrm \
-    "$repo/build-ubuntu/probe-window.c" -L"$libraries" -Wl,-rpath-link,"$libraries" \
-    headers/usr/lib/aarch64-linux-gnu/libxcb-composite.a -l:libxcb-dri3.so.0 -l:libxcb.so.1 \
-    -o ubuntuvm-probe-window
+cp "$runtime/system.img.gz" "$runtime/integration.cpio.gz" .
+cp "$runtime/runtime.sha256" base-runtime.sha256
+sh "$repo/build-ubuntu/verify-runtime-manifest.sh" base-runtime.sha256
+gzip -d system.img.gz
+
+sysroot=$work/sysroot
+sh "$repo/build-ubuntu/prepare-arm64-sysroot.sh" "$sysroot" libdrm-dev libxcb-dri3-dev libxcb-composite0-dev
+"$sysroot/cc" -std=gnu17 -O2 -Wall -Wextra -Werror -I"$sysroot/usr/include/libdrm" \
+    "$repo/build-ubuntu/probe-window.c" "$sysroot/usr/lib/aarch64-linux-gnu/libxcb-composite.a" \
+    -lxcb-dri3 -lxcb -o ubuntuvm-probe-window
 
 cat > ubuntuvm-window-probe.service <<'EOF'
 [Unit]
@@ -48,6 +51,12 @@ debugfs -R 'stat /usr/local/bin/ubuntuvm-probe-window' system.img | grep -q 'Mod
 debugfs -R 'stat /etc/systemd/system/multi-user.target.wants/ubuntuvm-window-probe.service' system.img |
     grep -q 'Fast link dest: "../ubuntuvm-window-probe.service"'
 
-mkdir -p "$runtime/window-probe"
-gzip -1 system.img
-mv system.img.gz "$runtime/window-probe/system.img.gz"
+mkdir -p "$output"
+publish=$(mktemp -d "$output/.runtime.XXXXXXXX")
+gzip -n -1 < system.img > "$publish/system.img.gz"
+{
+    (cd "$publish" && sha256sum system.img.gz)
+    sha256sum integration.cpio.gz base-runtime.sha256
+} > "$publish/runtime.sha256"
+mv -f "$publish/system.img.gz" "$output/system.img.gz"
+mv -f "$publish/runtime.sha256" "$output/runtime.sha256"

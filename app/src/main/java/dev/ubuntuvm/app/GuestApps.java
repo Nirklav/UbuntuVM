@@ -167,11 +167,21 @@ final class GuestApps {
             if (channel != RfbSession.DesktopChannel.INPUT) {
                 throw new IOException("Unexpected Ubuntu app display channel.");
             }
-            return connect("OPEN");
+            LocalSocket opening = open("OPEN");
+            boolean opened = false;
+            try {
+                int status = opening.getInputStream().read();
+                if (status == 2) throw new IOException("Ubuntu app window or TigerVNC displays are busy.");
+                if (status != 0) throw new IOException("Ubuntu declined the app window request.");
+                opened = true;
+                return opening;
+            } finally {
+                if (!opened) opening.close();
+            }
         }
 
-        LocalSocket connectGpu() throws IOException {
-            return connect("OPEN_GPU");
+        LocalSocket requestGpu() throws IOException {
+            return open("OPEN_GPU");
         }
 
         LocalSocket connectWindowFrames() throws IOException {
@@ -179,9 +189,9 @@ final class GuestApps {
                     LocalSocket.SOCKET_SEQPACKET);
         }
 
-        private LocalSocket connect(String operation) throws IOException {
+        private LocalSocket open(String operation) throws IOException {
             LocalSocket opening = GuestRuntime.connect(path);
-            boolean opened = false;
+            boolean sent = false;
             try {
                 synchronized (this) {
                     if (closed) throw new IOException("Ubuntu app window has closed.");
@@ -189,14 +199,11 @@ final class GuestApps {
                 }
                 opening.setSoTimeout(40_000);
                 String command = operation + " " + width + " " + height + " " + applicationId;
-                DataInputStream input = new DataInputStream(request(opening, command));
-                if (input.readUnsignedByte() != 0) {
-                    throw new IOException("Ubuntu declined the app window request.");
-                }
-                opened = true;
+                request(opening, command);
+                sent = true;
                 return opening;
             } finally {
-                if (!opened) opening.close();
+                if (!sent) opening.close();
             }
         }
 

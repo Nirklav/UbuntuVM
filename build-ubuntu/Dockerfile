@@ -10,9 +10,8 @@ FROM ubuntu:24.04 AS window-stream
 RUN apt-get update \
     && apt-get install -y --no-install-recommends gcc libc6-dev libdrm-dev libx11-dev \
         libxcomposite-dev libxdamage-dev libxext-dev libxrender-dev libxtst-dev libxcb-dri3-dev
-COPY window-stream.c /build/
-RUN gcc -std=gnu17 -O2 -Wall -Wextra -Werror -I/usr/include/libdrm /build/window-stream.c \
-    -lXcomposite -lXdamage -lXext -lXrender -lXtst -lX11 -lxcb-dri3 -lxcb -o /window-stream
+COPY build-window-stream.sh window-stream.c /build/
+RUN sh /build/build-window-stream.sh /window-stream
 
 FROM ubuntu:24.04 AS guest
 
@@ -61,7 +60,7 @@ COPY --from=guest /usr/lib/ubuntuvm-ffmpeg /input/usr/lib/ubuntuvm-ffmpeg
 COPY --from=guest /usr/share/doc/ubuntuvm-ffmpeg /input/usr/share/doc/ubuntuvm-ffmpeg
 COPY --from=guest /integration-deps /dependencies
 COPY files/ /build/files/
-COPY package-integration.sh integration-init.sh integration-install.sh integration-version /build/
+COPY package-integration.sh integration-init.sh integration-install.sh integration-maintscript.sh integration-version /build/
 RUN sh /build/package-integration.sh /input /dependencies /build/busybox /out
 
 FROM guest AS configured-guest
@@ -73,6 +72,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends e2fsprogs \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=configured-guest / /guest/
+COPY --from=integration /out/integration.cpio.gz /out/integration.cpio.gz
 RUN mkdir -p /out /guest/dev /guest/proc /guest/sys /guest/run /guest/tmp \
     && chmod 1777 /guest/tmp \
     && printf 'ubuntu-vm\n' > /guest/etc/hostname \
@@ -80,8 +80,8 @@ RUN mkdir -p /out /guest/dev /guest/proc /guest/sys /guest/run /guest/tmp \
     && cp /guest/boot/vmlinuz-* /out/kernel \
     && cp /guest/boot/initrd.img-* /out/initrd \
     && mke2fs -q -t ext4 -d /guest /out/system.img 4G \
-    && gzip -1 /out/system.img
+    && gzip -1 /out/system.img \
+    && cd /out && sha256sum system.img.gz integration.cpio.gz > runtime.sha256
 
 FROM scratch AS artifact
 COPY --from=pack /out/ /
-COPY --from=integration /out/integration.cpio.gz /integration.cpio.gz

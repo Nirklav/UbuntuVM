@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
 
-until ss -H -ltn 'sport = :5900' | grep -q .; do
+until ss -H -lx | grep -Fq ' /run/ubuntuvm-display/rfb '; do
     sleep 0.1
 done

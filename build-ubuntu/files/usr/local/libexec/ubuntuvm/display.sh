@@ -9,5 +9,5 @@ case " $(cat /proc/cmdline) " in
 esac
 
 exec runuser -u ubuntu -- /usr/bin/Xtigervnc :0 -auth "$XAUTHORITY" -nolisten tcp \
-    -geometry 1600x900 -depth 24 -interface 10.0.2.15 -rfbport 5900 \
+    -geometry 1600x900 -depth 24 -rfbport -1 -rfbunixpath /run/ubuntuvm-display/rfb -rfbunixmode 0600 \
     -SecurityTypes None -AlwaysShared -AcceptSetDesktopSize -SendPrimary=0 -SetPrimary=0

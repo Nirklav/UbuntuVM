@@ -47,6 +47,7 @@
     <string name="vm_guest_app_starting">Opening Ubuntu app…</string>
     <string name="vm_guest_app_boot_interrupted">Ubuntu stopped before the app could open.</string>
     <string name="vm_guest_app_failed">Ubuntu didn’t open this app.</string>
+    <string name="vm_guest_app_text_rejected">Some characters couldn’t be typed in the Ubuntu app.</string>
     <string name="vm_guest_app_widget">Ubuntu app</string>
     <string name="vm_guest_app_shortcut_add">Add to Home screen</string>
     <string name="vm_guest_app_shortcut_add_named">Add %1$s to Home screen</string>
@@ -122,7 +123,7 @@
     <string name="vm_disk_grow">Expand disk</string>
     <string name="vm_disk_export">Export backup</string>
     <string name="vm_disk_restore">Restore backup</string>
-    <string name="vm_disk_confirm_restore">Restoring a backup replaces the current disk and all changes made since the backup.</string>
+    <string name="vm_disk_confirm_restore">The backup replaces the current disk once Ubuntu starts successfully from it. Any changes made since the backup will be lost.</string>
     <string name="vm_disk_choose_backup">Choose backup</string>
     <string name="vm_disk_capacity_hint">New disk capacity (GiB)</string>
     <string name="vm_disk_grow_message">Ubuntu applies the new capacity on the next boot. The disk uses more Android storage as you save files in Ubuntu.</string>
@@ -133,7 +134,10 @@
     <string name="vm_disk_exporting">Exporting the Ubuntu disk…</string>
     <string name="vm_disk_exported">Ubuntu disk backup exported.</string>
     <string name="vm_disk_restoring">Restoring the Ubuntu disk…</string>
+    <string name="vm_disk_restore_queued">Backup staged. Start Ubuntu to finish restoring it.</string>
     <string name="vm_disk_restored">Ubuntu disk restored.</string>
+    <string name="vm_disk_restore_failed">The backup restore couldn’t be completed. Start Ubuntu again or choose another backup.</string>
+    <string name="vm_disk_restore_rollback_failed">Undoing the restore couldn’t finish. Try starting Ubuntu again.</string>
     <string name="vm_disk_invalid_image">The file is not a valid UbuntuVM disk backup.</string>
     <string name="vm_disk_operation_failed">Couldn’t complete the disk operation. Check available storage and try again.</string>
     <string name="vm_disk_requires_shutdown">Shut down Ubuntu and wait for any disk operation to finish.</string>

@@ -22,8 +22,6 @@ import java.util.stream.Collectors;
 import java.util.zip.GZIPInputStream;
 
 final class GuestRuntime {
-    private static final long DISK_SIZE = 4L * GuestDisk.GIB;
-
     private GuestRuntime() {}
 
     static final class StartupException extends IOException {
@@ -82,7 +80,6 @@ final class GuestRuntime {
         File file = GuestDisk.path(context);
         File directory = file.getParentFile();
         Files.createDirectories(directory.toPath());
-        Files.deleteIfExists(GuestDisk.restoreTemporary(context).toPath());
         if (file.exists()) return file;
 
         File previousUmlDisk = GuestDisk.existing(context);
@@ -111,9 +108,9 @@ final class GuestRuntime {
             disk.setLength(0);
             byte[] buffer = new byte[64 * 1024];
             long position = 0;
-            while (position < DISK_SIZE) {
+            while (position < GuestDisk.BASE_SIZE) {
                 startup.throwIfCancelled();
-                int count = (int) Math.min(buffer.length, DISK_SIZE - position);
+                int count = (int) Math.min(buffer.length, GuestDisk.BASE_SIZE - position);
                 source.readFully(buffer, 0, count);
                 int first = 0;
                 while (first < count && buffer[first] == 0) first++;

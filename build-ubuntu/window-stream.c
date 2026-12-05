@@ -26,6 +26,8 @@
 #include <xcb/dri3.h>
 
 enum { MAX_LAYERS = 16, MIN_WIDTH = 320, MIN_HEIGHT = 240, MAX_WIDTH = 2560, MAX_HEIGHT = 1600 };
+enum { KEYCODE_COUNT = 256, DESKTOP_KEYCODE_RESERVE = 4 };
+enum { WINDOW_TEXT = 0x0100, WINDOW_TEXT_END = 0x0101, WINDOW_TEXT_REJECTED = 1 };
 
 typedef struct {
     Window window;
@@ -43,8 +45,8 @@ typedef struct {
     const char *launch_id;
     Layer layers[MAX_LAYERS];
     unsigned count, buttons, pressed_count;
-    bool pressed[256];
-    bool focused, moved, dirty, owns_input;
+    KeySym pressed[KEYCODE_COUNT];
+    bool focused, moved, dirty, owns_input, text_rejected;
     unsigned width, height;
     unsigned source_width, source_height;
     Pixmap source;
@@ -416,16 +418,121 @@ static bool app_at_pointer(Stream *s, int x, int y)
     return false;
 }
 
+static bool key_is_down(const char *keys, KeyCode code)
+{
+    return (keys[code / 8] & (1u << (code % 8))) != 0;
+}
+
+static KeyCode lookup_text_key(XkbDescPtr map, KeySym sym, unsigned mods, const char *keys)
+{
+    for (unsigned code = map->min_key_code; code <= map->max_key_code; code++) {
+        KeySym translated;
+        unsigned consumed;
+        if (!map->map->modmap[code] && !key_is_down(keys, code) &&
+            XkbTranslateKeyCode(map, code, mods, &consumed, &translated) && translated == sym) return code;
+    }
+    return 0;
+}
+
+/* X clients can translate a queued event after XTest has returned. Keep every
+ * assigned keycode stable for those clients, and leave room for desktop VNC. */
+static KeyCode map_text_key(Stream *s, XkbDescPtr map, KeySym sym, unsigned mods,
+                            const char *keys)
+{
+    KeyCode code = 0;
+    unsigned available = 0;
+    for (int slot = map->max_key_code; slot >= map->min_key_code; slot--) {
+        if (!map->map->modmap[slot] && !XkbKeyNumGroups(map, slot) && !key_is_down(keys, slot)) {
+            if (!code) code = slot;
+            if (++available > DESKTOP_KEYCODE_RESERVE) break;
+        }
+    }
+    if (available <= DESKTOP_KEYCODE_RESERVE) return 0;
+
+    KeySym lower, upper;
+    XConvertCase(sym, &lower, &upper);
+    KeySym first = sym, second = NoSymbol;
+    if (lower != upper && (sym == lower || sym == upper)) {
+        KeySym other = sym == upper ? lower : upper;
+        if (mods & ShiftMask) {
+            first = other;
+            second = sym;
+        } else {
+            second = other;
+        }
+    }
+    int type = second ? XkbTwoLevelIndex : XkbOneLevelIndex;
+    XkbMapChangesRec changes = {0};
+    if (XkbChangeTypesOfKey(map, code, 1, XkbGroup1Mask, &type, &changes) != Success) return 0;
+    KeySym *syms = XkbKeySymsPtr(map, code);
+    syms[0] = first;
+    if (second) syms[1] = second;
+    changes.changed |= XkbKeySymsMask;
+    changes.first_key_sym = code;
+    changes.num_key_syms = 1;
+    x_error = 0;
+    if (!XkbChangeMap(s->display, map, &changes)) return 0;
+    XSync(s->display, False);
+    return x_error ? 0 : code;
+}
+
+static bool text_stroke(Stream *s, KeySym sym)
+{
+    if (!s->focused || !lock_input(s)) return false;
+    bool injected = false;
+    /* Focus and the keymap must stay valid through both halves of the stroke. */
+    XGrabServer(s->display);
+    XkbStateRec state;
+    if (app_has_keyboard(s) && XkbGetState(s->display, XkbUseCoreKbd, &state) == Success) {
+        // Changing an existing key type can resize its server-side action array.
+        XkbDescPtr map = XkbGetMap(s->display, XkbAllMapComponentsMask, XkbUseCoreKbd);
+        if (map) {
+            char keys[KEYCODE_COUNT / 8];
+            XQueryKeymap(s->display, keys);
+            unsigned mods = XkbBuildCoreState(state.mods, state.group);
+            KeyCode code = lookup_text_key(map, sym, mods, keys);
+            KeyCode shift = 0;
+            if (!code && !(mods & ShiftMask)) {
+                shift = XKeysymToKeycode(s->display, XK_Shift_L);
+                if (shift && !key_is_down(keys, shift)) code = lookup_text_key(map, sym, mods | ShiftMask, keys);
+                if (!code) shift = 0;
+            }
+            if (!code) code = map_text_key(s, map, sym, mods, keys);
+            if (code) {
+                if (shift) XTestFakeKeyEvent(s->display, shift, True, CurrentTime);
+                XTestFakeKeyEvent(s->display, code, True, CurrentTime);
+                XTestFakeKeyEvent(s->display, code, False, CurrentTime);
+                if (shift) XTestFakeKeyEvent(s->display, shift, False, CurrentTime);
+                injected = true;
+            }
+            XkbFreeKeyboard(map, XkbAllComponentsMask, True);
+        }
+    }
+    XUngrabServer(s->display);
+    unlock_idle_input(s);
+    XFlush(s->display);
+    return injected;
+}
+
+static bool is_text_keysym(KeySym sym)
+{
+    if ((sym >= 0x20 && sym <= 0x7e) || (sym >= 0xa0 && sym <= 0xff)) return true;
+    return sym >= 0x01000100 && sym <= 0x0110ffff && !(sym >= 0x0100d800 && sym <= 0x0100dfff);
+}
+
 static void key_event(Stream *s, KeySym sym, bool down)
 {
-    KeyCode code = XKeysymToKeycode(s->display, sym);
+    if (sym == NoSymbol) return;
+    unsigned code = 1;
+    while (code < KEYCODE_COUNT && s->pressed[code] != sym) code++;
+    if (code == KEYCODE_COUNT) code = down ? XKeysymToKeycode(s->display, sym) : 0;
     if (!code) return;
     if (!down && s->pressed[code]) {
         XTestFakeKeyEvent(s->display, code, False, CurrentTime);
-        s->pressed[code] = false;
+        s->pressed[code] = NoSymbol;
         s->pressed_count--;
     } else if (down && s->focused && lock_input(s)) {
-        if (app_has_keyboard(s)) {
+        if ((!s->pressed[code] || s->pressed[code] == sym) && app_has_keyboard(s)) {
             KeyCode shift = XKeysymToKeycode(s->display, XK_Shift_L);
             bool needs_shift = XkbKeycodeToKeysym(s->display, code, 0, 0) != sym &&
                                XkbKeycodeToKeysym(s->display, code, 0, 1) == sym &&
@@ -434,7 +541,7 @@ static void key_event(Stream *s, KeySym sym, bool down)
             XTestFakeKeyEvent(s->display, code, True, CurrentTime);
             if (needs_shift) XTestFakeKeyEvent(s->display, shift, False, CurrentTime);
             s->pressed_count += !s->pressed[code];
-            s->pressed[code] = true;
+            s->pressed[code] = sym;
         }
     }
     unlock_idle_input(s);
@@ -468,7 +575,20 @@ static bool input(Stream *s, bool *pending)
         uint32_t sym;
         if (recv(s->client, data, 7, MSG_WAITALL) != 7) return false;
         memcpy(&sym, data + 3, sizeof(sym));
-        key_event(s, ntohl(sym), data[0] != 0);
+        sym = ntohl(sym);
+        unsigned flags = read16(data + 1);
+        if (flags == WINDOW_TEXT_END && !data[0] && !sym) {
+            if (s->text_rejected) {
+                // A zero resource ID distinguishes a status packet from a frame.
+                uint32_t packet[] = { 0, htonl(WINDOW_TEXT_REJECTED) };
+                s->text_rejected = false;
+                return send_bytes(s->client, packet, sizeof(packet));
+            }
+        } else if (flags == WINDOW_TEXT) {
+            if (data[0] && (!is_text_keysym(sym) || !text_stroke(s, sym))) s->text_rejected = true;
+        } else {
+            key_event(s, sym, data[0] != 0);
+        }
         return true;
     }
     case 5: {
@@ -580,6 +700,7 @@ static bool run(Stream *s)
             XEvent event;
             XNextEvent(s->display, &event);
             if (event.type == s->damage_event + XDamageNotify) s->dirty = true;
+            else if (event.type == MappingNotify) XRefreshKeyboardMapping(&event.xmapping);
             else rescan = true;
         }
         if (rescan || now >= scan_at) {

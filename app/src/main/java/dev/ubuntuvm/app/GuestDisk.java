@@ -24,6 +24,7 @@ import java.util.zip.GZIPOutputStream;
 
 final class GuestDisk {
     static final int GIB = 1024 * 1024 * 1024;
+    static final long BASE_SIZE = 4L * GIB;
     private static final int BUFFER_SIZE = 1024 * 1024;
 
     private GuestDisk() {}
@@ -32,11 +33,25 @@ final class GuestDisk {
         return new File(context.getFilesDir(), "vm/system.img");
     }
 
-    static File restoreTemporary(Context context) {
+    private static File restoreTemporary(Context context) {
         return new File(context.getFilesDir(), "vm/restore.img.part");
     }
 
+    private static File stagedRestore(Context context) {
+        return new File(context.getFilesDir(), "vm/restore.img");
+    }
+
+    private static File previousDisk(Context context) {
+        return new File(context.getFilesDir(), "vm/system.img.rollback");
+    }
+
+    private static File restoreWithoutDisk(Context context) {
+        return new File(context.getFilesDir(), "vm/restore-no-previous-disk");
+    }
+
     static File existing(Context context) {
+        File previous = previousDisk(context);
+        if (previous.isFile() || restoreWithoutDisk(context).isFile()) return previous;
         File disk = path(context);
         if (disk.isFile()) return disk;
         File legacy = new File(context.getFilesDir(), "uml/system.img");
@@ -57,6 +72,7 @@ final class GuestDisk {
     }
 
     static void grow(Context context, long target) throws IOException {
+        rollbackRestore(context);
         File existing = existing(context);
         if (!existing.isFile()) throw new IOException("No Ubuntu disk.");
         try (RandomAccessFile disk = new RandomAccessFile(existing, "rw");
@@ -70,11 +86,13 @@ final class GuestDisk {
 
     static void exportImage(Context context, Uri destination) throws IOException {
         boolean complete = false;
-        try (RandomAccessFile disk = new RandomAccessFile(existing(context), "r");
-             FileLock lock = lock(disk, true)) {
-            try (GZIPOutputStream output = new GZIPOutputStream(new BufferedOutputStream(
-                    Objects.requireNonNull(context.getContentResolver().openOutputStream(destination, "wt")),
-                    BUFFER_SIZE), 64 * 1024)) {
+        try {
+            rollbackRestore(context);
+            try (RandomAccessFile disk = new RandomAccessFile(existing(context), "r");
+                 FileLock lock = lock(disk, true);
+                 GZIPOutputStream output = new GZIPOutputStream(new BufferedOutputStream(
+                         Objects.requireNonNull(context.getContentResolver().openOutputStream(destination, "wt")),
+                         BUFFER_SIZE), 64 * 1024)) {
                 byte[] buffer = new byte[BUFFER_SIZE];
                 int count;
                 while ((count = disk.read(buffer)) != -1) output.write(buffer, 0, count);
@@ -92,6 +110,7 @@ final class GuestDisk {
     }
 
     static void restore(Context context, Uri backup) throws IOException {
+        rollbackRestore(context);
         File destination = path(context);
         Files.createDirectories(destination.getParentFile().toPath());
         File previous = existing(context);
@@ -105,7 +124,7 @@ final class GuestDisk {
                 disk.setLength(0);
                 byte[] buffer = new byte[BUFFER_SIZE];
                 source.readFully(buffer, 0, 2048);
-                readFilesystemSize(buffer, 2048, 1024);
+                if (readFilesystemSize(buffer, 2048, 1024) < BASE_SIZE) throw new InvalidImage();
                 disk.write(buffer, 0, 2048);
                 long size = 2048;
                 int count;
@@ -120,10 +139,61 @@ final class GuestDisk {
                 filesystemSize(disk);
                 disk.getFD().sync();
             }
-            Files.move(temporary.toPath(), destination.toPath(),
+            Files.move(temporary.toPath(), stagedRestore(context).toPath(),
                     StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
         } finally {
             Files.deleteIfExists(temporary.toPath());
+        }
+    }
+
+    static boolean beginRestore(Context context) throws IOException {
+        rollbackRestore(context);
+        Files.deleteIfExists(restoreTemporary(context).toPath());
+        File staged = stagedRestore(context);
+        if (!staged.isFile()) return false;
+
+        // Record the original state before changing the backing path used by UML.
+        File previous = existing(context);
+        try (RandomAccessFile disk = previous.isFile() ? new RandomAccessFile(previous, "rw") : null;
+             FileLock lock = disk != null ? lock(disk, false) : null) {
+            if (disk != null) {
+                Files.move(previous.toPath(), previousDisk(context).toPath(), StandardCopyOption.ATOMIC_MOVE);
+            } else {
+                Files.createFile(restoreWithoutDisk(context).toPath());
+            }
+            Files.move(staged.toPath(), path(context).toPath(), StandardCopyOption.ATOMIC_MOVE);
+        } catch (IOException error) {
+            try {
+                rollbackRestore(context);
+            } catch (IOException rollbackError) {
+                error.addSuppressed(rollbackError);
+            }
+            throw error;
+        }
+        return true;
+    }
+
+    static void commitRestore(Context context) throws IOException {
+        File previous = previousDisk(context);
+        Files.delete((previous.isFile() ? previous : restoreWithoutDisk(context)).toPath());
+    }
+
+    static void rollbackRestore(Context context) throws IOException {
+        File previous = previousDisk(context);
+        File noPrevious = restoreWithoutDisk(context);
+        if (!previous.isFile() && !noPrevious.isFile()) return;
+
+        File candidate = path(context);
+        // An orphaned UML supervisor may still have the candidate open after the app dies.
+        try (RandomAccessFile disk = candidate.isFile() ? new RandomAccessFile(candidate, "rw") : null;
+             FileLock lock = disk != null ? lock(disk, false) : null) {
+            if (previous.isFile()) {
+                Files.move(previous.toPath(), candidate.toPath(),
+                        StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } else {
+                Files.deleteIfExists(candidate.toPath());
+                Files.delete(noPrevious.toPath());
+            }
         }
     }
 

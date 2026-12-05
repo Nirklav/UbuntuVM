@@ -1,8 +1,8 @@
 # UbuntuVM Improvement Report
 
-For daily use on the Galaxy Z Fold8 and in Samsung DeX, prioritize audio output. For performance, start with Firefox video playback and the latency of individual app windows. Revisit guest Vulkan when there is a specific application to support.
+For daily use on the Galaxy Z Fold8 and in Samsung DeX, prioritize audio output. Revisit guest Vulkan when there is a specific application to support.
 
-This report uses the repository source, existing Galaxy SM-F971B benchmarks, and the documentation of comparable projects. It includes no new measurements from the phone.
+This report draws on the repository source, Galaxy SM-F971B benchmarks, and documentation from comparable projects.
 
 ## Everyday use
 
@@ -12,9 +12,7 @@ This report uses the repository source, existing Galaxy SM-F971B benchmarks, and
 
 ### Firefox video playback
 
-On the Galaxy SM-F971B, software FFmpeg decoded 480 frames of 1080p60 H.264 in 8.0 seconds. The current MediaCodec bridge took 15.5–17.9 seconds. Packing and transferring the decoded YUV420 frames back into Ubuntu took 35–41 ms per frame at p95. The measurement ended when the decoded frames reached guest memory. [Performance benchmarks](BENCHMARKS.md#galaxy-sm-f971b) · [MediaCodec output path](app/src/main/java/dev/ubuntuvm/app/MediaCodecBridge.java#L319)
-
-Compare software decoding and MediaCodec during actual Firefox playback on the Fold at the same resolution and frame rate. Record dropped frames, CPU usage, and temperature over a sustained run. Use those results to choose a default per codec and resolution and to decide whether reducing the cost of transferring decoded frames is worth pursuing.
+Extend Firefox playback comparisons to other codecs and resolutions. Measure latency from the MediaCodec bridge through guest rendering to see where frames miss their presentation deadlines. Use the results to assess whether any workloads benefit from enabling MediaCodec by default. [Firefox playback results](BENCHMARKS.md#firefox-playback)
 
 ### Individual app windows
 

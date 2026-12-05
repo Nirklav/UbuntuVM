@@ -18,6 +18,9 @@ final class RfbMessages {
     static final int TAB = 0xff09;
     static final int RETURN = 0xff0d;
     static final int DELETE = 0xffff;
+    static final int WINDOW_TEXT_REJECTED = 1;
+    private static final int WINDOW_TEXT = 0x0100;
+    private static final int WINDOW_TEXT_END = 0x0101;
 
     private RfbMessages() {}
 
@@ -71,9 +74,15 @@ final class RfbMessages {
     }
 
     static void key(DataOutputStream output, int keysym, boolean pressed) throws IOException {
+        key(output, keysym, pressed, 0);
+    }
+
+    private static void key(DataOutputStream output, int keysym, boolean pressed, int flags)
+            throws IOException {
         output.writeByte(4);
         output.writeBoolean(pressed);
-        output.writeShort(0);
+        // The window helper's reserved bytes are ignored by earlier guests.
+        output.writeShort(flags);
         output.writeInt(keysym);
     }
 
@@ -81,7 +90,7 @@ final class RfbMessages {
         return codePoint <= 255 ? codePoint : 0x01000000 | codePoint;
     }
 
-    static int typeText(DataOutputStream output, String text, int index, int chunkSize)
+    static int typeText(DataOutputStream output, String text, int index, int chunkSize, boolean gpuWindow)
             throws IOException {
         int end = Math.min(text.length(), index + chunkSize);
         while (index < end) {
@@ -93,8 +102,13 @@ final class RfbMessages {
                 case '\t' -> TAB;
                 default -> Character.isISOControl(codePoint) ? 0 : characterKeysym(codePoint);
             };
-            if (keysym != 0) stroke(output, keysym);
+            if (keysym != 0) {
+                int flags = gpuWindow && keysym != RETURN && keysym != TAB ? WINDOW_TEXT : 0;
+                key(output, keysym, true, flags);
+                key(output, keysym, false, flags);
+            }
         }
+        if (gpuWindow && index == text.length()) key(output, 0, false, WINDOW_TEXT_END);
         return index;
     }
 

@@ -1,0 +1,12 @@
+[Unit]
+Description=UbuntuVM host desktop socket
+# Network setup runs after sockets.target.
+DefaultDependencies=no
+Requires=ubuntuvm-network.service
+After=ubuntuvm-network.service
+Before=systemd-user-sessions.service shutdown.target
+Conflicts=shutdown.target
+
+[Socket]
+ListenStream=10.0.2.15:5900
+NoDelay=yes

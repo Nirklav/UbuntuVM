@@ -85,7 +85,7 @@ def launch_app(app_id):
         # A desktop Firefox instance otherwise opens on :0 or locks the default profile.
         profile = Path.home() / ".mozilla/firefox/ubuntuvm-window"
         profile.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.execlp("firefox", "firefox", "--no-remote", "--profile", str(profile))
+        os.execl("/usr/local/bin/firefox", "firefox", "--no-remote", "--profile", str(profile))
     app = Gio.DesktopAppInfo.new(app_id)
     if app is None:
         raise RuntimeError(f"Could not find {app_id}")

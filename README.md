@@ -7,18 +7,20 @@ An Android foreground service manages UML. On a disk built with virtio-gpu suppo
 ## Build
 
 - Android SDK Platform 36.1, Build Tools 36.0.0, and JDK 17 or later.
-- The dedicated x86_64 `UbuntuVM-Build` VM. Use QEMU user-mode with ARM64 binfmt support, `cpio`, and `e2fsprogs` for the guest image. The UML kernel build uses Android NDK r30, Git, Make, bc, Bison, Flex, Python 3, and the ELF and OpenSSL development libraries.
+- The dedicated x86_64 `UbuntuVM-Build` VM. The guest rebuild uses `gcc-aarch64-linux-gnu`, QEMU user-mode with ARM64 binfmt support, `cpio`, `e2fsprogs`, `make`, `patch`, `curl`, `xz-utils`, and `ubuntu-keyring`. The UML kernel build uses Android NDK r30, Git, Make, bc, Bison, Flex, Python 3, and the ELF and OpenSSL development libraries.
 
 Open the build VM from PowerShell and change to the repository root.
 
 ```powershell
-wsl -d UbuntuVM-Build
+wsl -d UbuntuVM-Build -u root
 ```
 
-Rebuild the guest disk and boot archive together from a pristine UbuntuVM Ubuntu 24.04 GNOME runtime. Keep the seed's `system.img.gz`, `integration.cpio.gz`, `kernel`, and `initrd` together. The script uses `build/ubuntu-runtime` as both seed and output by default. Pass a separate seed directory as the second argument to keep the previous artifacts for upgrade testing.
+Rebuild the guest disk and boot archive together from a pristine UbuntuVM Ubuntu 24.04 GNOME runtime. Keep the seed's `system.img.gz`, `integration.cpio.gz`, `kernel`, `initrd`, and `runtime.sha256` (when present) together. The script uses `build/ubuntu-runtime` as both seed and output by default. Pass a separate seed directory as the second argument to keep the previous artifacts for upgrade testing. The rebuild cross-compiles the checked-out window streamer and the patched FFmpeg release against signed Ubuntu 24.04 ARM64 packages in a temporary sysroot. It needs network access to the Ubuntu ports archive and ffmpeg.org.
 
 ```sh
-sudo bash build-ubuntu/rebuild-runtime.sh build/ubuntu-runtime /path/to/pristine-runtime
+test -e /proc/sys/fs/binfmt_misc/qemu-aarch64 || \
+    cat /usr/lib/binfmt.d/qemu-aarch64.conf > /proc/sys/fs/binfmt_misc/register
+bash build-ubuntu/rebuild-runtime.sh build/ubuntu-runtime /path/to/pristine-runtime
 ```
 
 Build the Android graphics and networking services in the same VM. `QEMU_SOURCE` points to a clean QEMU 11.1.3 source tree because the build applies the local graphics patches. The VM keeps the cross-built dependencies under `/opt/android-deps`.
@@ -63,9 +65,11 @@ The Android UML services build uses the standalone `contrib/vhost-user-gpu` code
 
 Shut down Ubuntu, install the new APK over your existing UbuntuVM installation, then choose **Start Ubuntu**. On UbuntuVM's Ubuntu 24.04 GNOME disks, the app installs the integration package bundled with the APK before starting the desktop. The guest keeps its disk, home directory, installed apps, and locally edited package configuration. The package updates the UbuntuVM display, input, networking, app-window, file transfer and Firefox integration together. It installs required bundled dependencies offline when missing. Ubuntu and application updates still use APT as usual.
 
+UbuntuVM systemd defaults live under `/usr/lib/systemd/system`. An update moves recognized stock units out of `/etc/systemd/system` and keeps local full-unit overrides, masks, and drop-ins there. Full-unit overrides take precedence over the updated defaults. Use `sudo systemctl edit <unit>` to customize individual settings and receive future changes to the rest of the unit.
+
 The controls panel shows **Guest integration** and its installed version. If startup fails, open **Startup log** on the error screen. The next start retries an incomplete integration update. Legacy Xfce disks keep their existing desktop and boot with their existing integration.
 
-For VM builds, the guest build exports `integration.cpio.gz` beside `system.img.gz` in `build/ubuntu-runtime`. The boot archive carries the `ubuntuvm-guest-integration` Debian package, which is also installed in newly built guest images. Increment [integration-version](build-ubuntu/integration-version) when publishing a guest integration change.
+For VM builds, the guest build exports `integration.cpio.gz` beside `system.img.gz` in `build/ubuntu-runtime`. Gradle checks both staged assets against the checksum manifest produced by the same guest build. The boot archive carries the `ubuntuvm-guest-integration` Debian package, which is also installed in newly built guest images. Increment [integration-version](build-ubuntu/integration-version) when publishing a guest integration change.
 
 The translucent button on the right edge of the desktop opens the UbuntuVM controls panel. Use **Session** to reconnect to the desktop, minimize the app, or shut down Ubuntu. In full-screen mode, this section can also show the Android system bars.
 
@@ -91,7 +95,7 @@ To send a file to Android, open the UbuntuVM controls panel and choose **Share U
 
 Shut down Ubuntu and open **Ubuntu disk** on the start screen. The menu shows the disk's capacity. **Expand disk** increases that capacity and Ubuntu grows its filesystem during the next boot. The image uses additional Android storage as Ubuntu writes data.
 
-**Export backup** saves the entire disk as a compressed `.img.gz` file to the Android location you choose. **Restore backup** takes an UbuntuVM backup from the Android file picker and replaces the existing disk after validating the staged image. Keep enough free space on Android for the restored image while the current disk is still present.
+**Export backup** saves the entire disk as a compressed `.img.gz` file to the Android location you choose. **Restore backup** checks and stages an UbuntuVM backup from the Android file picker. The next start boots the staged disk and commits the restore when Ubuntu reaches the desktop. If that boot fails or is interrupted, the following start uses the previous disk. Keep enough free space on Android for both images until the restore completes.
 
 ## Open an Ubuntu app in its own window
 
@@ -158,7 +162,16 @@ UbuntuVM starts the UML desktop with 4 GiB of guest RAM and four virtual CPUs. I
 
 In Firefox `about:support`, check that **Compositing** shows `WebRender` and that the renderer contains `virgl`. Xorg uses Mesa to drive VirGL. Android logs the actual OpenGL ES renderer under `UML VirGL renderer`.
 
-Firefox launched from the Ubuntu menu or as `firefox` in the terminal uses the guest's private FFmpeg 6.1.5 build on UML. It forwards eligible 8-bit H.264, VP8, VP9, and AV1 packets to Android over `/dev/dri/ubuntuvm-codec`. Android selects a hardware MediaCodec decoder and returns YUV420 frames. If no compatible session opens, FFmpeg uses its software decoder. Firefox can also select its own decoder for a stream. The guest policy defaults `media.ffvpx.enabled` to `false` so FFmpeg can handle VP8 and VP9. The browser's RDD sandbox stays enabled. Check Android `logcat -s UbuntuVM` for `UML MediaCodec` and a vendor codec name to confirm the video path. The bridge returns CPU-accessible frames, so Firefox's VA-API status does not identify it.
+Firefox uses software video decoding by default on UML. To try Android MediaCodec from an Ubuntu terminal, quit Firefox and start it with `UBUNTUVM_MEDIACODEC=1 firefox`. When the codec device and bundled libraries are available, the launcher selects UbuntuVM's private FFmpeg 6.1.5 build. It forwards eligible 8-bit H.264, VP8, VP9, and AV1 packets to Android over `/dev/dri/ubuntuvm-codec`. Android selects a hardware MediaCodec decoder and returns YUV420 frames. If no compatible session opens, FFmpeg uses its software decoder. Firefox can also select its own decoder for a stream. The guest policy defaults `media.ffvpx.enabled` to `false` so FFmpeg can handle VP8 and VP9. The browser's RDD sandbox stays enabled. Check Android `logcat -s UbuntuVM` for `UML MediaCodec` and a vendor codec name to confirm that the bridge opened a decoder. [Firefox playback benchmarks](BENCHMARKS.md#firefox-playback)
+
+For Firefox opened from UbuntuVM's separate app windows, run `sudo systemctl edit ubuntuvm-app-windows.service` inside Ubuntu and add this drop-in.
+
+```ini
+[Service]
+Environment=UBUNTUVM_MEDIACODEC=1
+```
+
+Close any separate app windows, run `sudo systemctl restart ubuntuvm-app-windows.service`, and reopen Firefox from UbuntuVM. Remove the line from the drop-in and restart the service to restore the software default.
 
 The guest integration package includes the Xorg configuration and the private FFmpeg build. The FFmpeg build uses the upstream LGPL 2.1-or-later release and the local patches in `build-ubuntu`.
 

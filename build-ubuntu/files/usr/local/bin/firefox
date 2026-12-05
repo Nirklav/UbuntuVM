@@ -1,8 +1,7 @@
 #!/bin/sh
 
-if [ -c /dev/dri/ubuntuvm-codec ] && [ -r /usr/lib/ubuntuvm-ffmpeg/libavcodec.so.60 ] &&
-        [ "${UBUNTUVM_MEDIACODEC:-1}" = 1 ]; then
-    export UBUNTUVM_MEDIACODEC=1
+if [ "${UBUNTUVM_MEDIACODEC:-0}" = 1 ] && [ -c /dev/dri/ubuntuvm-codec ] &&
+        [ -r /usr/lib/ubuntuvm-ffmpeg/libavcodec.so.60 ]; then
     export LD_LIBRARY_PATH="/usr/lib/ubuntuvm-ffmpeg${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
 

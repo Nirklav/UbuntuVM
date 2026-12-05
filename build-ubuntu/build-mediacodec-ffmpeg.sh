@@ -18,7 +18,8 @@ install -m644 "$script_dir/mediacodec-ffmpeg.inc.c" libavcodec/ubuntuvm_mediacod
 set --
 if [ "$(uname -m)" != aarch64 ]; then
     set -- --enable-cross-compile --arch=aarch64 --target-os=linux \
-        --cross-prefix="${FFMPEG_CROSS_PREFIX:-aarch64-linux-gnu-}"
+        --cross-prefix="${FFMPEG_CROSS_PREFIX:-aarch64-linux-gnu-}" \
+        --cc="${CC:-${FFMPEG_CROSS_PREFIX:-aarch64-linux-gnu-}gcc}"
     if [ -n "${FFMPEG_SYSROOT:-}" ]; then
         target=$FFMPEG_SYSROOT/usr/aarch64-linux-gnu
         set -- "$@" --sysroot="$FFMPEG_SYSROOT" "--extra-cflags=-isystem $target/include" \

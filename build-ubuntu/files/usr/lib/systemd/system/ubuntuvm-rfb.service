@@ -1,0 +1,9 @@
+[Unit]
+Description=UbuntuVM host desktop relay
+PartOf=ubuntuvm-rfb.socket
+
+[Service]
+User=ubuntu
+PrivateNetwork=yes
+NoNewPrivileges=yes
+ExecStart=/usr/bin/python3 /usr/local/libexec/ubuntuvm/desktop-rfb.py

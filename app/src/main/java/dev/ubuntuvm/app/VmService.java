@@ -31,6 +31,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 import java.util.zip.ZipException;
 
 public final class VmService extends Service {
@@ -39,6 +40,7 @@ public final class VmService extends Service {
     private static final long BOOT_TIMEOUT_MS = 180_000;
     private static final int STARTUP_LOG_LIMIT = 32_768;
     private static final String INTEGRATION_MARKER = "UbuntuVM integration ";
+    private static final Pattern RESTORE_READY = Pattern.compile("(?:.*\\bwait-desktop\\.sh\\[\\d+]: )?Ready!");
     private static final long CLIPBOARD_RECONNECT_MS = 2000;
     // Allow 15 seconds for mconsole, 120 seconds for guest shutdown, and process-group cleanup.
     private static final long SHUTDOWN_WAIT_SECONDS = 140;
@@ -59,7 +61,7 @@ public final class VmService extends Service {
     enum DiskOperation {
         GROW(R.string.vm_disk_growing, R.string.vm_disk_grow_queued),
         EXPORT(R.string.vm_disk_exporting, R.string.vm_disk_exported),
-        RESTORE(R.string.vm_disk_restoring, R.string.vm_disk_restored);
+        RESTORE(R.string.vm_disk_restoring, R.string.vm_disk_restore_queued);
 
         final int working;
         final int complete;
@@ -286,12 +288,12 @@ public final class VmService extends Service {
 
     @Override
     public void onDestroy() {
+        Run run = active;
+        if (run != null) run.startup.cancel();
         observers.clear();
         displayRequests.shutdownNow();
-        Run run = active;
         if (run != null) {
             run.closeClipboard();
-            run.startup.cancel();
             if (!run.stopping) run.process.thenAccept(Process::destroy);
         }
         super.onDestroy();
@@ -300,6 +302,8 @@ public final class VmService extends Service {
     private void boot(Run run) {
         String failure = "";
         boolean ready = false;
+        boolean restoring = false;
+        boolean restoreIntegrationChecked = false;
         Process process = null;
         StringBuilder log = new StringBuilder();
         Runnable timeout = () -> {
@@ -309,6 +313,8 @@ public final class VmService extends Service {
             }
         };
         try {
+            run.startup.throwIfCancelled();
+            restoring = GuestDisk.beginRestore(this);
             process = run.engine.start(run.startup);
             run.process.complete(process);
             main.post(() -> {
@@ -331,6 +337,15 @@ public final class VmService extends Service {
                         if (line.startsWith(INTEGRATION_MARKER)) {
                             String event = line.substring(INTEGRATION_MARKER.length());
                             main.post(() -> handleIntegrationEvent(run, event, timeout));
+                            if (restoring) {
+                                if (event.equals("failed") || event.equals("boot-failed")) {
+                                    throw new IOException(line);
+                                }
+                                // Legacy Xfce disks use their existing desktop integration.
+                                if (event.startsWith("installed ") || event.equals("unsupported")) {
+                                    restoreIntegrationChecked = true;
+                                }
+                            }
                         }
                         if (line.equals("UbuntuVM disk growing")) {
                             main.post(() -> {
@@ -345,8 +360,16 @@ public final class VmService extends Service {
                                     Toast.LENGTH_LONG).show());
                         }
                     }
-                    if (!ready && line.contains("Ready!")) {
+                    if (!ready && (restoring ? restoreIntegrationChecked && RESTORE_READY.matcher(line).matches()
+                            : line.contains("Ready!"))) {
+                        if (restoring) {
+                            synchronized (run.startup) {
+                                run.startup.throwIfCancelled();
+                                GuestDisk.commitRestore(this);
+                            }
+                        }
                         ready = true;
+                        boolean restored = restoring;
                         String bootLog = log.toString();
                         main.post(() -> {
                             if (active == run && !run.stopping) {
@@ -356,7 +379,9 @@ public final class VmService extends Service {
                                         .notify(NOTIFICATION, notification(R.string.vm_notification_running));
                                 openClipboard(run);
                                 publish(Phase.READY, "");
-                                if (integrationFailed) {
+                                if (restored) {
+                                    Toast.makeText(this, R.string.vm_disk_restored, Toast.LENGTH_LONG).show();
+                                } else if (integrationFailed) {
                                     Toast.makeText(this, integrationStatus, Toast.LENGTH_LONG).show();
                                 }
                             }
@@ -387,6 +412,17 @@ public final class VmService extends Service {
                 }
             }
             run.engine.close();
+            boolean failedRestore = restoring && !ready;
+            if (failedRestore) {
+                try {
+                    GuestDisk.rollbackRestore(this);
+                    failure = getString(R.string.vm_disk_restore_failed);
+                } catch (IOException error) {
+                    failure = getString(R.string.vm_disk_restore_rollback_failed);
+                    log.append(failure).append('\n').append(error);
+                    Log.w("UbuntuVM", failure, error);
+                }
+            }
             String detail = failure;
             String bootLog = log.toString();
             main.post(() -> {
@@ -395,7 +431,7 @@ public final class VmService extends Service {
                 startupLog = bootLog;
                 if (run.stopping) {
                     run.stopFinished.thenAccept(shutdownDetail -> main.post(() -> {
-                        String reason = run.stopReason;
+                        String reason = failedRestore ? detail : run.stopReason;
                         if (reason.isEmpty()) reason = shutdownDetail;
                         if (reason.isEmpty() && run.process.isCompletedExceptionally()) reason = detail;
                         complete(run, reason);
@@ -440,11 +476,13 @@ public final class VmService extends Service {
     }
 
     private void requestStop(Run run, String reason) {
-        if (run.stopping) return;
-        run.stopping = true;
+        synchronized (run.startup) {
+            if (run.stopping) return;
+            run.startup.cancel();
+            run.stopReason = reason;
+            run.stopping = true;
+        }
         run.closeClipboard();
-        run.startup.cancel();
-        run.stopReason = reason;
         publish(Phase.STOPPING, "");
         new Thread(() -> stop(run), "Ubuntu shutdown").start();
     }

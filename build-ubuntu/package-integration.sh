@@ -2,7 +2,7 @@
 set -eu
 
 source=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-guest=${1:?Usage: package-integration.sh GUEST_ROOT DEPENDENCY_DEBS STATIC_BUSYBOX OUTPUT_DIRECTORY}
+native=${1:?Usage: package-integration.sh NATIVE_FILES DEPENDENCY_DEBS STATIC_BUSYBOX OUTPUT_DIRECTORY}
 dependencies=${2:?Specify the directory of offline dependency packages}
 busybox=${3:?Specify the static ARM64 BusyBox executable}
 output=${4:?Specify the output directory}
@@ -18,31 +18,22 @@ find "$package" -type f -exec chmod 0644 {} +
 chmod 0755 "$package/usr/local/libexec/ubuntuvm/"*.sh "$package/usr/local/bin/firefox"
 for path in usr/lib/ubuntuvm-ffmpeg usr/share/doc/ubuntuvm-ffmpeg usr/local/libexec/ubuntuvm/window-stream; do
     mkdir -p "$package/$(dirname "$path")"
-    cp -a "$guest/$path" "$package/$path"
+    cp -a "$native/$path" "$package/$path"
 done
 cat > "$package/DEBIAN/control" <<EOF
 Package: ubuntuvm-guest-integration
 Version: $version
 Architecture: arm64
 Maintainer: UbuntuVM
-Depends: tigervncserver (>= 1.16.2), openbox, wmctrl, python3-gi, gir1.2-gtk-3.0, x11-utils, xauth, dbus-x11, libxcomposite1, libxdamage1, libxrender1, libxtst6, libxcb-dri3-0, libgl1-mesa-dri, libegl-mesa0
+Depends: tigervncserver (>= 1.16.2), openbox, wmctrl, python3, python3-gi, gir1.2-gtk-3.0, x11-utils, xauth, dbus-x11, libxcomposite1, libxdamage1, libxrender1, libxtst6, libxcb-dri3-0, libgl1-mesa-dri, libegl-mesa0
 Replaces: ubuntuvm-acceleration (<= 0.1)
 Description: UbuntuVM guest integration
  Display, input, networking, application windows, file transfers, and Firefox acceleration.
 EOF
-# Keep locally edited configuration. Service customizations can use systemd drop-ins.
-find "$package/etc" -type f ! -path '*/systemd/system/*' -printf '/etc/%P\n' | sort > "$package/DEBIAN/conffiles"
-cat > "$package/DEBIAN/postinst" <<'EOF'
-#!/bin/sh
-set -eu
-if [ "$1" = configure ]; then
-    if getent group render >/dev/null; then
-        usermod --append --groups render ubuntu
-    fi
-    systemctl --root=/ enable ubuntuvm-network.service ubuntuvm-desktop.service ubuntuvm-app-windows.service
-fi
-EOF
-chmod 0755 "$package/DEBIAN/postinst"
+find "$package/etc" -type f -printf '/etc/%P\n' | sort > "$package/DEBIAN/conffiles"
+for maintscript in preinst postinst postrm; do
+    install -m755 "$source/integration-maintscript.sh" "$package/DEBIAN/$maintscript"
+done
 dpkg-deb --root-owner-group --build "$package" "$output/ubuntuvm-guest-integration.deb"
 
 ramfs=$work/ramfs

@@ -7,6 +7,7 @@ import android.graphics.RectF;
 import android.net.LocalSocket;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.Surface;
 
@@ -24,6 +25,7 @@ final class RfbSession implements AutoCloseable {
     private static final int ROWS_PER_COPY = 16;
     private static final int MAX_CURSOR_SIZE = 512;
     private static final int MAX_DELETE_KEYS = 4096;
+    private static final int GPU_RELEASE_TIMEOUT_MS = 5_000;
     private final Object pixelsLock = new Object();
     private final RfbInputQueue inputEvents = new RfbInputQueue();
     private final RfbClipboard clipboard = new RfbClipboard(inputEvents);
@@ -77,6 +79,8 @@ final class RfbSession implements AutoCloseable {
 
         void disconnected();
 
+        void textRejected();
+
         void cursorChanged(Cursor cursor);
 
         void sharedModeChanged(SharedFramebufferView.Mode mode);
@@ -112,7 +116,7 @@ final class RfbSession implements AutoCloseable {
     private void read(Connector connector, GuestApps.Window window) {
         try {
             if (window != null && readGpuWindow(window)) return;
-            readDesktop(connector);
+            if (!closed) readDesktop(connector);
         } catch (IOException error) {
             if (!closed) {
                 Log.w("UbuntuVM", "Desktop connection failed.", error);
@@ -154,16 +158,24 @@ final class RfbSession implements AutoCloseable {
 
     private boolean readGpuWindow(GuestApps.Window window) throws IOException {
         boolean presented = false;
+        LocalSocket broker = null;
+        DataInputStream input = null;
         try (LocalSocket frames = window.connectWindowFrames()) {
             framebufferSocket = frames;
             if (closed) return true;
             frames.setSoTimeout(5000);
-            try (SharedFramebuffer framebuffer = new SharedFramebuffer(frames, true);
-                 LocalSocket broker = window.connectGpu()) {
+            try (SharedFramebuffer framebuffer = new SharedFramebuffer(frames, true)) {
+                broker = window.requestGpu();
                 socket = broker;
                 if (closed) return true;
+                input = new DataInputStream(new BufferedInputStream(broker.getInputStream()));
+                int status = input.read();
+                if (status != 0) {
+                    // A refusal holds no reservation. OPEN can still succeed if only the GPU slots are full.
+                    Log.i("UbuntuVM", "VirGL window unavailable. Opening a TigerVNC window.");
+                    return false;
+                }
                 broker.setSoTimeout(5000);
-                DataInputStream input = new DataInputStream(new BufferedInputStream(broker.getInputStream()));
                 DataOutputStream output = new DataOutputStream(broker.getOutputStream());
                 int stream = input.readInt();
                 if (stream == 0) throw new IOException("Invalid VirGL window stream.");
@@ -171,6 +183,15 @@ final class RfbSession implements AutoCloseable {
                 SharedFramebufferView.Mode mode = null;
                 while (!closed) {
                     int resource = input.readInt();
+                    if (resource == 0) {
+                        if (!presented || input.readInt() != RfbMessages.WINDOW_TEXT_REJECTED) {
+                            throw new IOException("Invalid VirGL window status.");
+                        }
+                        main.post(() -> {
+                            if (listener != null) listener.textRejected();
+                        });
+                        continue;
+                    }
                     int width = input.readUnsignedShort();
                     int height = input.readUnsignedShort();
                     checkDimensions(width, height);
@@ -227,11 +248,35 @@ final class RfbSession implements AutoCloseable {
         } catch (IOException | LinkageError error) {
             if (closed) return true;
             if (presented) throw new IOException("VirGL window disconnected.", error);
-            Log.i("UbuntuVM", "VirGL window unavailable. Opening a TigerVNC window. " + error);
-            return false;
+            Log.i("UbuntuVM", "VirGL window unavailable. " + error);
+            if (input != null) awaitGpuRelease(broker, input);
+            return closed;
         } finally {
+            closeSocket(broker);
+            socket = null;
             framebufferSocket = null;
             if (!presented) showSharedMode(null);
+        }
+    }
+
+    private void awaitGpuRelease(LocalSocket broker, DataInputStream input) throws IOException {
+        // EOF on this connection arrives after the guest has stopped the app and released its reservation.
+        try {
+            broker.shutdownOutput();
+        } catch (IOException ignored) {
+            // The guest may have already closed its side. Confirm EOF below.
+        }
+        long deadline = SystemClock.elapsedRealtime() + GPU_RELEASE_TIMEOUT_MS;
+        byte[] pending = new byte[1024];
+        try {
+            while (!closed) {
+                long remaining = deadline - SystemClock.elapsedRealtime();
+                if (remaining <= 0) throw new IOException("GPU window teardown timed out.");
+                broker.setSoTimeout((int) remaining);
+                if (input.read(pending) == -1) return;
+            }
+        } catch (IOException error) {
+            if (!closed) throw new IOException("Cannot confirm that the Ubuntu GPU window closed.", error);
         }
     }
 
@@ -624,7 +669,7 @@ final class RfbSession implements AutoCloseable {
     }
 
     boolean typeText(CharSequence text) {
-        return text.length() == 0 || (inputReady && inputEvents.typeText(text));
+        return text.length() == 0 || (inputReady && inputEvents.typeText(text, gpuWindow));
     }
 
     boolean deleteText(int before, int after) {

@@ -10,7 +10,7 @@ docker build --platform linux/amd64 --build-arg UBUNTUVM_WINDOW_PROBE=1 --target
 
 On a Linux build host with the QEMU sources, Android NDK, and Android native dependencies from the standard services build, set `UBUNTUVM_WINDOW_PROBE=1`, `UML_OUTPUT` to the absolute path of `build/qemu-android/window-probe`, and `QEMU_SOURCE` to a fresh copy of the pinned QEMU tree when running `build-android-uml-services.sh`.
 
-Prepare the scratch guest on an Ubuntu build host with `aarch64-linux-gnu-gcc`, `e2fsprogs`, and `dpkg-deb`. The script reads `build/ubuntu-runtime/system.img.gz` and writes `build/ubuntu-runtime/window-probe/system.img.gz`.
+Prepare the scratch guest in `UbuntuVM-Build` after rebuilding the standard guest runtime. The script verifies the disk and boot archive against `build/ubuntu-runtime/runtime.sha256` and writes the scratch disk and its own checksum manifest to `build/ubuntu-runtime/window-probe`. Prepare the scratch guest again after updating the standard guest runtime.
 
 ```sh
 sh build-ubuntu/prepare-window-probe.sh

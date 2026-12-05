@@ -1,7 +1,7 @@
 [Unit]
 Description=UbuntuVM virtual X11 display
-After=ubuntuvm-network.service
-Requires=ubuntuvm-network.service
+After=ubuntuvm-network.service ubuntuvm-rfb.socket
+Requires=ubuntuvm-network.service ubuntuvm-rfb.socket
 PartOf=ubuntuvm-desktop.service
 
 [Service]

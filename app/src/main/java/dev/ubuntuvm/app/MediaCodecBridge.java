@@ -10,6 +10,9 @@ import android.media.MediaFormat;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.os.Process;
+import android.os.Trace;
+import android.system.ErrnoException;
+import android.system.Os;
 import android.util.Log;
 
 import java.io.BufferedInputStream;
@@ -18,6 +21,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.EOFException;
+import java.io.FileDescriptor;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.HashSet;
@@ -38,6 +42,7 @@ final class MediaCodecBridge implements AutoCloseable {
     private static final int MAX_PACKET = 8 * 1024 * 1024;
     private static final int MAX_CONFIG = 64 * 1024;
     private static final int MAX_SESSIONS = 4;
+    private static final int MSG_NOSIGNAL = 0x4000; // Linux socket flag omitted from the Android SDK.
     private static final byte[] ANNEX_B_START = {0, 0, 0, 1};
 
     private final String name = "ubuntuvm-codec-" + UUID.randomUUID();
@@ -107,7 +112,7 @@ final class MediaCodecBridge implements AutoCloseable {
             }
             output.writeInt(decoder == null ? UNAVAILABLE : OK);
             output.flush();
-            if (decoder != null) new Decoder(decoder, input, output, av1Config).run();
+            if (decoder != null) new Decoder(decoder, input, output, socket.getFileDescriptor(), av1Config).run();
         } catch (EOFException ignored) {
         } catch (IOException | RuntimeException error) {
             synchronized (this) {
@@ -221,6 +226,7 @@ final class MediaCodecBridge implements AutoCloseable {
         private final MediaCodec codec;
         private final DataInputStream input;
         private final DataOutputStream output;
+        private final FileDescriptor socket;
         private final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
         private final byte[] row = new byte[4096];
         private final byte[] chunk = new byte[65536];
@@ -228,10 +234,12 @@ final class MediaCodecBridge implements AutoCloseable {
         private boolean resendAv1Config;
         private boolean ended;
 
-        Decoder(MediaCodec codec, DataInputStream input, DataOutputStream output, byte[] av1Config) {
+        Decoder(MediaCodec codec, DataInputStream input, DataOutputStream output,
+                FileDescriptor socket, byte[] av1Config) {
             this.codec = codec;
             this.input = input;
             this.output = output;
+            this.socket = socket;
             this.av1Config = av1Config;
         }
 
@@ -336,9 +344,14 @@ final class MediaCodecBridge implements AutoCloseable {
                     output.writeInt(format.getInteger(MediaFormat.KEY_COLOR_RANGE, 0));
                     output.writeInt(format.getInteger(MediaFormat.KEY_COLOR_STANDARD, 0));
                     output.writeInt(format.getInteger(MediaFormat.KEY_COLOR_TRANSFER, 0));
-                    copyPlane(planes[0], crop.left, crop.top, width, height);
-                    copyPlane(planes[1], crop.left / 2, crop.top / 2, (width + 1) / 2, (height + 1) / 2);
-                    copyPlane(planes[2], crop.left / 2, crop.top / 2, (width + 1) / 2, (height + 1) / 2);
+                    Trace.beginSection("UbuntuVM MediaCodec planes to guest");
+                    try {
+                        copyPlane(planes[0], crop.left, crop.top, width, height);
+                        copyPlane(planes[1], crop.left / 2, crop.top / 2, (width + 1) / 2, (height + 1) / 2);
+                        copyPlane(planes[2], crop.left / 2, crop.top / 2, (width + 1) / 2, (height + 1) / 2);
+                    } finally {
+                        Trace.endSection();
+                    }
                 }
             } finally {
                 codec.releaseOutputBuffer(index, false);
@@ -353,6 +366,10 @@ final class MediaCodecBridge implements AutoCloseable {
             if (rowStride <= 0 || pixelStride <= 0 || end >= pixels.limit()) {
                 throw new IOException("Invalid MediaCodec plane layout");
             }
+            if (pixels.isDirect() && pixelStride == 1 && (rowStride == width || height == 1)) {
+                sendPackedPlane(pixels, (int) start, (int) end + 1);
+                return;
+            }
             for (int i = 0; i < height; i++) {
                 int offset = (int) (start + (long) i * rowStride);
                 if (pixelStride == 1) {
@@ -362,6 +379,23 @@ final class MediaCodecBridge implements AutoCloseable {
                     for (int j = 0; j < width; j++) row[j] = pixels.get(offset + j * pixelStride);
                 }
                 output.write(row, 0, width);
+            }
+        }
+
+        private void sendPackedPlane(ByteBuffer pixels, int start, int end) throws IOException {
+            // Keep the frame header and any previous plane ahead of the direct write.
+            output.flush();
+            ByteBuffer packed = pixels.duplicate();
+            packed.position(start);
+            packed.limit(end);
+            try {
+                while (packed.hasRemaining()) {
+                    if (Os.sendto(socket, packed, MSG_NOSIGNAL, null, 0) <= 0) {
+                        throw new EOFException("MediaCodec frame socket closed");
+                    }
+                }
+            } catch (ErrnoException error) {
+                throw error.rethrowAsIOException();
             }
         }
     }

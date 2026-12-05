@@ -22,6 +22,7 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.FrameLayout;
+import android.widget.Toast;
 
 final class DesktopView extends FrameLayout implements InputManager.InputDeviceListener {
     private static final float TOUCHPAD_GAIN = 1.5f;
@@ -134,6 +135,11 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
             public void disconnected() {
                 detachSession();
                 failed.run();
+            }
+
+            @Override
+            public void textRejected() {
+                Toast.makeText(getContext(), R.string.vm_guest_app_text_rejected, Toast.LENGTH_SHORT).show();
             }
 
             @Override
