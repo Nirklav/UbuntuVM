@@ -7,21 +7,35 @@ An Android foreground service manages UML. On a disk built with virtio-gpu suppo
 ## Build
 
 - Android SDK Platform 36.1, Build Tools 36.0.0, and JDK 17 or later.
-- Docker with Linux ARM64 container support to build the guest image.
-- An x86_64 Linux build host with Android NDK r30, Git, Make, bc, Bison, Flex, Python 3, and the ELF and OpenSSL development libraries for the UML desktop kernel.
+- The dedicated x86_64 `UbuntuVM-Build` VM. Use QEMU user-mode with ARM64 binfmt support, `cpio`, and `e2fsprogs` for the guest image. The UML kernel build uses Android NDK r30, Git, Make, bc, Bison, Flex, Python 3, and the ELF and OpenSSL development libraries.
+
+Open the build VM from PowerShell and change to the repository root.
 
 ```powershell
-docker build --platform linux/arm64 --target artifact --output type=local,dest=build/ubuntu-runtime build-ubuntu
-docker build --platform linux/amd64 --target artifact --output type=local,dest=build/qemu-android -f build-uml/android-services/Dockerfile.android build-uml/android-services
+wsl -d UbuntuVM-Build
 ```
 
-Build the UML desktop runtime on the Linux host. Run the command from the repository root and use a work directory on the Linux filesystem.
+Rebuild the guest disk and boot archive together from a pristine UbuntuVM Ubuntu 24.04 GNOME runtime. Keep the seed's `system.img.gz`, `integration.cpio.gz`, `kernel`, and `initrd` together. The script uses `build/ubuntu-runtime` as both seed and output by default. Pass a separate seed directory as the second argument to keep the previous artifacts for upgrade testing.
+
+```sh
+sudo bash build-ubuntu/rebuild-runtime.sh build/ubuntu-runtime /path/to/pristine-runtime
+```
+
+Build the Android graphics and networking services in the same VM. `QEMU_SOURCE` points to a clean QEMU 11.1.3 source tree because the build applies the local graphics patches. The VM keeps the cross-built dependencies under `/opt/android-deps`.
+
+```sh
+export PATH=/opt/android-ndk-r30/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH
+QEMU_SOURCE=/path/to/qemu-11.1.3 UML_OUTPUT="$PWD/build/qemu-android" \
+    sh build-uml/android-services/build-android-uml-services.sh
+```
+
+Build the UML desktop runtime from the repository root with a work directory on the VM's Linux filesystem.
 
 ```sh
 NDK=/opt/android-ndk-r30 bash build-uml/build-probe.sh /tmp/ubuntuvm-uml-work desktop
 ```
 
-Assemble the app and run lint from the repository root.
+Assemble the app and run lint from the repository root on Windows.
 
 ```powershell
 .\gradlew.bat :app:assembleDebug :app:lintDebug -PwithVm=true
@@ -29,13 +43,25 @@ Assemble the app and run lint from the repository root.
 
 `-PwithUml=true` is an alias for `-PwithVm=true`. To check the interface on an x86_64 emulator, build `:app:assembleDebug` without either flag.
 
+For final use, build the release APK with the existing Android debug keystore. The signed file is `app/build/outputs/apk/release/app-release.apk`.
+
+```powershell
+.\gradlew.bat :app:assembleRelease -PwithVm=true `
+    "-Pandroid.injected.signing.store.file=$env:USERPROFILE\.android\debug.keystore" `
+    "-Pandroid.injected.signing.store.password=android" `
+    "-Pandroid.injected.signing.key.alias=androiddebugkey" `
+    "-Pandroid.injected.signing.key.password=android"
+```
+
 Install `app/build/outputs/apk/debug/app-debug.apk` on an ARM64 device running Android 11 or later and select **Start Ubuntu**. On first launch, the app extracts the disk image, boots Ubuntu, and opens the Ubuntu GNOME session on Xorg. The Ubuntu disk is saved between sessions.
 
 The app keeps its `dev.ubuntuvm.app` application ID and uses the existing disk at `files/vm/system.img`. If an earlier combined build created only `files/uml/system.img`, UbuntuVM moves that disk to `files/vm/system.img`. If both disks exist, UbuntuVM opens `files/vm/system.img` and leaves the other disk at `files/uml/system.img`.
 
+The Android UML services build uses the standalone `contrib/vhost-user-gpu` code from QEMU 11.1.3 for graphics and libslirp 4.9.7 for networking. It also pins Pixman 0.46.4, virglrenderer 1.3.0, and NDK r30. Android extracts the UML executables and launcher at installation.
+
 ## Update an existing Ubuntu disk
 
-Shut down Ubuntu, install the new APK over your existing UbuntuVM installation, then choose **Start Ubuntu**. On UbuntuVM's Ubuntu 24.04 GNOME disks, the app installs the integration package bundled with the APK before starting the desktop. The guest keeps its disk, home directory, installed apps, and locally edited package configuration. The package updates the UbuntuVM display, input, networking, app-window and Firefox integration together. It installs required bundled dependencies offline when missing. Ubuntu and application updates still use APT as usual.
+Shut down Ubuntu, install the new APK over your existing UbuntuVM installation, then choose **Start Ubuntu**. On UbuntuVM's Ubuntu 24.04 GNOME disks, the app installs the integration package bundled with the APK before starting the desktop. The guest keeps its disk, home directory, installed apps, and locally edited package configuration. The package updates the UbuntuVM display, input, networking, app-window, file transfer and Firefox integration together. It installs required bundled dependencies offline when missing. Ubuntu and application updates still use APT as usual.
 
 The controls panel shows **Guest integration** and its installed version. If startup fails, open **Startup log** on the error screen. The next start retries an incomplete integration update. Legacy Xfce disks keep their existing desktop and boot with their existing integration.
 
@@ -55,7 +81,17 @@ The keyboard button at the bottom right toggles the Android keyboard. Choose **S
 
 Copy and paste plain text normally between Android, the Ubuntu desktop, and separate Ubuntu app windows. UbuntuVM syncs Unicode and multiline text automatically. If you copy in another Android app, the text becomes available in Ubuntu as soon as an UbuntuVM window receives focus, because Android restricts background clipboard reads.
 
-The Android UML services build uses the standalone `contrib/vhost-user-gpu` code from QEMU 11.1.3 for graphics and libslirp 4.9.7 for networking. It also pins Pixman 0.46.4, virglrenderer 1.3.0, and NDK r30. Android extracts the UML executables and launcher at installation.
+## Share files between Android and Ubuntu
+
+In an Android app, select one or more files, choose **Share**, then select **UbuntuVM**. Confirm the copy. UbuntuVM can start Ubuntu for you and saves the files in `~/Downloads/Android`. When a filename already exists, UbuntuVM adds a numeric suffix to the new copy.
+
+To send a file to Android, open the UbuntuVM controls panel and choose **Share Ubuntu files**. Browse the Ubuntu home folder and tap a file to open the Android share sheet. File exchange uses the current integration on UbuntuVM Ubuntu 24.04 GNOME disks.
+
+## Expand, export, or restore the Ubuntu disk
+
+Shut down Ubuntu and open **Ubuntu disk** on the start screen. The menu shows the disk's capacity. **Expand disk** increases that capacity and Ubuntu grows its filesystem during the next boot. The image uses additional Android storage as Ubuntu writes data.
+
+**Export backup** saves the entire disk as a compressed `.img.gz` file to the Android location you choose. **Restore backup** takes an UbuntuVM backup from the Android file picker and replaces the existing disk after validating the staged image. Keep enough free space on Android for the restored image while the current disk is still present.
 
 ## Open an Ubuntu app in its own window
 
@@ -84,12 +120,13 @@ The guest uses the ARM64 Firefox DEB from Mozilla. [Mozilla installation guide](
 
 ## Test the guest on a PC
 
-```powershell
-docker build -t ubuntuvm-host-qemu -f build-ubuntu/Dockerfile.smoke build-ubuntu
-docker run --rm --network none --mount "type=bind,source=$($PWD.Path),target=/src,readonly" ubuntuvm-host-qemu python3 /src/build-ubuntu/smoke.py /src/build/ubuntu-runtime
+Run this command from the repository root inside `UbuntuVM-Build` with Python 3 and `qemu-system-aarch64`.
+
+```sh
+python3 build-ubuntu/smoke.py build/ubuntu-runtime --files
 ```
 
-The smoke test boots a temporary copy of the disk image, checks GNOME frames and the cursor from QEMU's virtio-gpu display, opens and closes the calendar with mouse and keyboard input, and shuts down the guest through QMP. Use `--legacy` to exercise the TigerVNC desktop path, `--app-windows` to verify separate app displays and resize, or `--display-profiles` to verify guest resolution and interface scale changes. On a Linux build host with Python 3 and `qemu-system-aarch64`, run the test directly with `python3 build-ubuntu/smoke.py build/ubuntu-runtime`.
+The smoke test boots a temporary copy of the disk image, checks GNOME frames and the cursor from QEMU's virtio-gpu display, opens and closes the calendar with mouse and keyboard input, and shuts down the guest through QMP. `--files` also checks both directions of file exchange. Use `--legacy` to exercise the TigerVNC desktop path, `--app-windows` to verify separate app displays and resize, or `--display-profiles` to verify guest resolution and interface scale changes.
 
 ## UML compatibility probe
 

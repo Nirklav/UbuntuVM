@@ -28,7 +28,7 @@ Maintainer: UbuntuVM
 Depends: tigervncserver (>= 1.16.2), openbox, wmctrl, python3-gi, gir1.2-gtk-3.0, x11-utils, xauth, dbus-x11, libxcomposite1, libxdamage1, libxrender1, libxtst6, libxcb-dri3-0, libgl1-mesa-dri, libegl-mesa0
 Replaces: ubuntuvm-acceleration (<= 0.1)
 Description: UbuntuVM guest integration
- Display, input, networking, application windows, and Firefox acceleration.
+ Display, input, networking, application windows, file transfers, and Firefox acceleration.
 EOF
 # Keep locally edited configuration. Service customizations can use systemd drop-ins.
 find "$package/etc" -type f ! -path '*/systemd/system/*' -printf '/etc/%P\n' | sort > "$package/DEBIAN/conffiles"

@@ -27,6 +27,28 @@
             </intent-filter>
         </activity>
         <activity
+            android:name=".FileTransferActivity"
+            android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation|keyboardHidden"
+            android:exported="false"
+            android:resizeableActivity="true" />
+        <activity
+            android:name=".ReceiveFilesActivity"
+            android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation|keyboardHidden"
+            android:exported="true"
+            android:resizeableActivity="true">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+        </activity>
+        <provider
+            android:name=".SharedFileProvider"
+            android:authorities="${applicationId}.shared-files"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+        <activity
             android:name=".GuestShortcutPickerActivity"
             android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation|keyboardHidden"
             android:enableOnBackInvokedCallback="true"

@@ -205,6 +205,7 @@ public final class GuestAppActivity extends Activity {
                 status.setText(vmState.detail());
             }
             case STOPPING -> status.setText(R.string.vm_stopping);
+            case MAINTENANCE -> status.setText(vmState.detail());
             case READY -> openWindow();
             case IDLE, ERROR -> {
                 if (bootAttempted) {

@@ -27,6 +27,17 @@ for mountpoint in dev proc sys; do
 done
 
 if [ ! -e /poweroff-requested ]; then
+    for argument in $(/bin/busybox cat /root/proc/cmdline); do
+        if [ "$argument" = ubuntuvm.grow_root=1 ]; then
+            echo 'UbuntuVM disk growing'
+            if /bin/busybox chroot /root /sbin/resize2fs /dev/ubda; then
+                echo 'UbuntuVM disk grown'
+            else
+                echo 'UbuntuVM disk grow-failed'
+            fi
+            break
+        fi
+    done
     /bin/busybox chroot /root /bin/sh /run/ubuntuvm-update/install.sh ||
         echo 'UbuntuVM integration failed'
 fi

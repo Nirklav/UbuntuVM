@@ -56,14 +56,54 @@ def rfb_handshake(sock, stream):
     return width, height, read_exact(stream, name_length)
 
 
-def app_request(stack, root, token, command, timeout=40):
+def app_request(stack, root, token, command, timeout=40, payload=b""):
     sock = stack.enter_context(socket.socket(socket.AF_UNIX))
     sock.settimeout(timeout)
     sock.connect(str(root / "apps.sock"))
-    sock.sendall(f"UVAP1 {token}\n{command}\n".encode())
+    sock.sendall(f"UVAP1 {token}\n{command}\n".encode() + payload)
     stream = stack.enter_context(sock.makefile("rb"))
     assert read_exact(stream, 1) == b"\x00", command
     return sock, stream
+
+
+def verify_file_transfer(root, token):
+    def string(value):
+        data = value.encode("utf-8")
+        return struct.pack("!H", len(data)) + data
+
+    folder = "Downloads/Android"
+    name = "Файл из Android.bin"
+    contents = bytes(range(256)) * 300
+    with ExitStack() as stack:
+        sock, _ = app_request(stack, root, token, "FILE_PUT", payload=string("interrupted.bin"))
+        sock.sendall(struct.pack("!I", 10) + b"partial")
+    for data in (contents, b""):
+        with ExitStack() as stack:
+            sock, stream = app_request(stack, root, token, "FILE_PUT", payload=string(name))
+            for offset in range(0, len(data), 65536):
+                chunk = data[offset:offset + 65536]
+                sock.sendall(struct.pack("!I", len(chunk)) + chunk)
+            sock.sendall(bytes(4))
+            assert read_exact(stream, 1) == b"\x00"
+    with ExitStack() as stack:
+        _, stream = app_request(stack, root, token, "FILES", payload=string(folder) + string(""))
+        more, count = struct.unpack("!?H", read_exact(stream, 3))
+        assert not more
+        files = []
+        for _ in range(count):
+            is_directory, length = struct.unpack("!?H", read_exact(stream, 3))
+            assert not is_directory
+            files.append(read_exact(stream, length).decode("utf-8"))
+    duplicate = "Файл из Android (1).bin"
+    assert files == [duplicate, name], files
+    for basename, data in ((name, contents), (duplicate, b"")):
+        with ExitStack() as stack:
+            _, stream = app_request(stack, root, token, "FILE_GET", payload=string(f"{folder}/{basename}"))
+            received = bytearray()
+            while length := struct.unpack("!I", read_exact(stream, 4))[0]:
+                received.extend(read_exact(stream, length))
+            assert received == data
+    print("Guest file transfers preserved Unicode names, duplicates, empty files, and file contents.", flush=True)
 
 
 def verify_display_profiles(root, token):
@@ -313,7 +353,7 @@ def shut_down(path):
                         break
 
 
-def main(artifacts, screenshot, legacy, app_windows, display_profiles):
+def main(artifacts, screenshot, legacy, app_windows, display_profiles, files=False):
     with tempfile.TemporaryDirectory(prefix="ubuntuvm_") as location:
         root = Path(location)
         disk = root / "system.img"
@@ -332,7 +372,7 @@ def main(artifacts, screenshot, legacy, app_windows, display_profiles):
             boot_parameters += " ubuntuvm.display=virtio-gpu"
         token = secrets.token_hex(16)
         network = f"user,id=net,restrict=on,hostfwd=unix:{root / 'desktop.sock'}-:5900"
-        if app_windows or display_profiles:
+        if app_windows or display_profiles or files:
             boot_parameters += f" ubuntuvm.apps_token={token}"
             network += f",hostfwd=unix:{root / 'apps.sock'}-:5901"
         with log.open("wb") as output:
@@ -353,6 +393,8 @@ def main(artifacts, screenshot, legacy, app_windows, display_profiles):
                 wait_for(log, b"Ready!", qemu, 240)
                 if display_profiles:
                     verify_display_profiles(root, token)
+                if files:
+                    verify_file_transfer(root, token)
                 if app_windows:
                     verify_app_windows(root, token)
                 else:
@@ -376,7 +418,9 @@ if __name__ == "__main__":
     parser.add_argument("--legacy", action="store_true", help="boot with the TigerVNC desktop")
     parser.add_argument("--app-windows", action="store_true", help="verify separate Ubuntu app displays")
     parser.add_argument("--display-profiles", action="store_true", help="verify GNOME resolution and scale changes")
+    parser.add_argument("--files", action="store_true", help="verify file exchange through the guest broker")
     options = parser.parse_args()
-    if options.legacy and (options.app_windows or options.display_profiles):
-        parser.error("--app-windows and --display-profiles require the virtio-gpu desktop image")
-    main(options.artifacts.resolve(), options.screenshot, options.legacy, options.app_windows, options.display_profiles)
+    if options.legacy and (options.app_windows or options.display_profiles or options.files):
+        parser.error("--app-windows, --display-profiles and --files require the virtio-gpu desktop image")
+    main(options.artifacts.resolve(), options.screenshot, options.legacy, options.app_windows, options.display_profiles,
+         options.files)

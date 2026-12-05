@@ -1,13 +1,12 @@
 # UbuntuVM Improvement Report
 
-For daily use on the Galaxy Z Fold8 and in Samsung DeX, prioritize file exchange with Android and audio output. For performance, start with Firefox video playback and the latency of individual app windows. Revisit guest Vulkan when there is a specific application to support.
+For daily use on the Galaxy Z Fold8 and in Samsung DeX, prioritize audio output. For performance, start with Firefox video playback and the latency of individual app windows. Revisit guest Vulkan when there is a specific application to support.
 
 This report uses the repository source, existing Galaxy SM-F971B benchmarks, and the documentation of comparable projects. It includes no new measurements from the phone.
 
 ## Everyday use
 
-1. **File exchange and disk management.** Add an Android share target that saves incoming files to `~/Downloads/Android` and a way to share guest files back to Android. Add disk expansion and image export and restore while Ubuntu is shut down. New guest disks currently have a logical size of 4 GiB. [Disk preparation](app/src/main/java/dev/ubuntuvm/app/GuestRuntime.java#L25)
-2. **Audio output.** Route guest playback through Android so Linux apps use the phone's volume controls and current output device, including Bluetooth headphones. Playback is a useful first milestone by itself. [Podroid desktop and audio](https://github.com/ExTV/Podroid#features)
+**Audio output.** Route guest playback through Android so Linux apps use the phone's volume controls and current output device, including Bluetooth headphones. Playback is a useful first milestone by itself. [Podroid desktop and audio](https://github.com/ExTV/Podroid#features)
 
 ## Performance
 
@@ -29,8 +28,7 @@ Measure input-to-presentation latency, compositor time, wait time, and pixel cop
 | --- | --- |
 | Podroid | Review its audio bridge, startup stage reporting, and port forwarding. A first port-forwarding feature could let Android open a development server running in Ubuntu through `localhost`. [Podroid](https://github.com/ExTV/Podroid#features) |
 | DroidNative | Offer per-app scale and input settings and show the application's output when its window fails to open. Android notifications and media controls are candidates for a later release. [DroidNative](https://github.com/DroidNative/DroidNativeApp#using-droidnative) |
-| MagicDesk | Use the Android share sheet for file exchange. Consider drag and drop after the basic transfer works. [MagicDesk](https://github.com/mekhontsev/magicdesk) |
-| Android Linux Terminal | Use its disk resize screen as a reference for showing the current disk size and offering expansion. [Disk resize screen](https://android.googlesource.com/platform/packages/modules/Virtualization/+/refs/heads/main/android/TerminalApp/java/com/android/virtualization/terminal/SettingsDiskResizeActivity.kt) |
+| MagicDesk | Consider drag and drop for file exchange. [MagicDesk](https://github.com/mekhontsev/magicdesk) |
 
 ## When to prototype Vulkan
 

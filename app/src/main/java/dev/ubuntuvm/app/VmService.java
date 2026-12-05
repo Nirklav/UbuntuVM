@@ -8,6 +8,7 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Intent;
 import android.net.LocalSocket;
+import android.net.Uri;
 import android.os.Binder;
 import android.os.Handler;
 import android.os.IBinder;
@@ -17,6 +18,7 @@ import android.widget.Toast;
 
 import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.EOFException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -29,6 +31,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.zip.ZipException;
 
 public final class VmService extends Service {
     private static final String CHANNEL = "vm";
@@ -51,7 +54,26 @@ public final class VmService extends Service {
     private boolean integrationFailed;
     private volatile Run active;
 
-    public enum Phase { IDLE, STARTING, READY, STOPPING, ERROR }
+    public enum Phase { IDLE, STARTING, READY, STOPPING, ERROR, MAINTENANCE }
+
+    enum DiskOperation {
+        GROW(R.string.vm_disk_growing, R.string.vm_disk_grow_queued),
+        EXPORT(R.string.vm_disk_exporting, R.string.vm_disk_exported),
+        RESTORE(R.string.vm_disk_restoring, R.string.vm_disk_restored);
+
+        final int working;
+        final int complete;
+
+        DiskOperation(int working, int complete) {
+            this.working = working;
+            this.complete = complete;
+        }
+    }
+
+    static Intent diskRequest(Activity activity, DiskOperation operation, Uri document, long bytes) {
+        return new Intent(activity, VmService.class).setAction(operation.name()).setData(document)
+                .putExtra("bytes", bytes);
+    }
 
     public record State(Phase phase, String detail) {}
 
@@ -212,6 +234,16 @@ public final class VmService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent != null && intent.getAction() != null) {
+            if (active != null || state.phase() == Phase.MAINTENANCE) {
+                Toast.makeText(this, R.string.vm_disk_requires_shutdown, Toast.LENGTH_LONG).show();
+            } else {
+                maintainDisk(DiskOperation.valueOf(intent.getAction()), intent.getData(),
+                        intent.getLongExtra("bytes", 0));
+            }
+            return START_NOT_STICKY;
+        }
+        if (state.phase() == Phase.MAINTENANCE) return START_NOT_STICKY;
         if (active == null) {
             Run run = new Run(new UmlEngine(getApplicationContext()), new ClipboardSync(this, main));
             active = run;
@@ -223,6 +255,33 @@ public final class VmService extends Service {
             new Thread(() -> boot(run), "Ubuntu virtual machine").start();
         }
         return START_NOT_STICKY;
+    }
+
+    private void maintainDisk(DiskOperation operation, Uri document, long bytes) {
+        startForeground(NOTIFICATION, notification(operation.working));
+        publish(Phase.MAINTENANCE, getString(operation.working));
+        new Thread(() -> {
+            int message = operation.complete;
+            try {
+                switch (operation) {
+                    case GROW -> GuestDisk.grow(this, bytes);
+                    case EXPORT -> GuestDisk.exportImage(this, document);
+                    case RESTORE -> GuestDisk.restore(this, document);
+                }
+            } catch (GuestDisk.InvalidImage | EOFException | ZipException error) {
+                Log.w("UbuntuVM", "Invalid Ubuntu disk image", error);
+                message = R.string.vm_disk_invalid_image;
+            } catch (IOException | RuntimeException error) {
+                Log.w("UbuntuVM", "Disk operation failed: " + operation, error);
+                message = R.string.vm_disk_operation_failed;
+            }
+            String detail = getString(message);
+            main.post(() -> {
+                stopForeground(STOP_FOREGROUND_REMOVE);
+                stopSelf();
+                publish(Phase.IDLE, detail);
+            });
+        }, "Ubuntu disk maintenance").start();
     }
 
     @Override
@@ -272,6 +331,18 @@ public final class VmService extends Service {
                         if (line.startsWith(INTEGRATION_MARKER)) {
                             String event = line.substring(INTEGRATION_MARKER.length());
                             main.post(() -> handleIntegrationEvent(run, event, timeout));
+                        }
+                        if (line.equals("UbuntuVM disk growing")) {
+                            main.post(() -> {
+                                if (active == run && !run.stopping) {
+                                    publish(Phase.STARTING, getString(R.string.vm_disk_growing));
+                                    main.removeCallbacks(timeout);
+                                    main.postDelayed(timeout, BOOT_TIMEOUT_MS);
+                                }
+                            });
+                        } else if (line.equals("UbuntuVM disk grow-failed")) {
+                            main.post(() -> Toast.makeText(this, R.string.vm_disk_guest_grow_failed,
+                                    Toast.LENGTH_LONG).show());
                         }
                     }
                     if (!ready && line.contains("Ready!")) {

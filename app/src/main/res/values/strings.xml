@@ -91,4 +91,51 @@
     <string name="vm_shutdown_message">Save any open work in Ubuntu before shutting down.</string>
     <string name="vm_shutdown">Shut down</string>
     <string name="cancel">Cancel</string>
+    <string name="vm_share_ubuntu">Share Ubuntu files</string>
+    <string name="vm_share_import">Copy to Ubuntu</string>
+    <string name="vm_share_start_import">Start Ubuntu and copy</string>
+    <string name="vm_share_invalid">Choose a file when sharing to UbuntuVM.</string>
+    <plurals name="vm_share_received">
+        <item quantity="one">Copy %d file to ~/Downloads/Android.</item>
+        <item quantity="other">Copy %d files to ~/Downloads/Android.</item>
+    </plurals>
+    <plurals name="vm_share_imported">
+        <item quantity="one">Copied %d file to ~/Downloads/Android.</item>
+        <item quantity="other">Copied %d files to ~/Downloads/Android.</item>
+    </plurals>
+    <plurals name="vm_share_partial">
+        <item quantity="one">Copied %1$d of %2$d file to ~/Downloads/Android.</item>
+        <item quantity="other">Copied %1$d of %2$d files to ~/Downloads/Android.</item>
+    </plurals>
+    <string name="vm_share_copying">Copying…</string>
+    <string name="vm_share_loading">Loading Ubuntu files…</string>
+    <string name="vm_share_guest_stopped">Start Ubuntu to share its files.</string>
+    <string name="vm_share_up">Parent folder</string>
+    <string name="vm_share_more">Show more</string>
+    <string name="vm_share_home">Ubuntu home</string>
+    <string name="vm_share_empty">%1$s is empty.</string>
+    <string name="vm_share_failed">Couldn’t copy the Ubuntu file.</string>
+    <string name="vm_share_list_failed">Couldn’t open the Ubuntu folder.</string>
+    <string name="vm_disk_title">Ubuntu disk</string>
+    <string name="vm_disk_size">Ubuntu disk · %1$s GiB</string>
+    <string name="vm_disk_missing">No Ubuntu disk</string>
+    <string name="vm_disk_grow">Expand disk</string>
+    <string name="vm_disk_export">Export backup</string>
+    <string name="vm_disk_restore">Restore backup</string>
+    <string name="vm_disk_confirm_restore">Restoring a backup replaces the current disk and all changes made since the backup.</string>
+    <string name="vm_disk_choose_backup">Choose backup</string>
+    <string name="vm_disk_capacity_hint">New disk capacity (GiB)</string>
+    <string name="vm_disk_grow_message">Ubuntu applies the new capacity on the next boot. The disk uses more Android storage as you save files in Ubuntu.</string>
+    <string name="vm_disk_grow_invalid">Enter a whole number greater than %1$s GiB.</string>
+    <string name="vm_disk_growing">Expanding the Ubuntu disk…</string>
+    <string name="vm_disk_grow_queued">Disk expanded. Start Ubuntu to apply the new capacity.</string>
+    <string name="vm_disk_guest_grow_failed">Ubuntu couldn’t expand its filesystem. See the startup log.</string>
+    <string name="vm_disk_exporting">Exporting the Ubuntu disk…</string>
+    <string name="vm_disk_exported">Ubuntu disk backup exported.</string>
+    <string name="vm_disk_restoring">Restoring the Ubuntu disk…</string>
+    <string name="vm_disk_restored">Ubuntu disk restored.</string>
+    <string name="vm_disk_invalid_image">The file is not a valid UbuntuVM disk backup.</string>
+    <string name="vm_disk_operation_failed">Couldn’t complete the disk operation. Check available storage and try again.</string>
+    <string name="vm_disk_requires_shutdown">Shut down Ubuntu and wait for any disk operation to finish.</string>
+    <string name="vm_disk_no_picker">No Android document picker is available.</string>
 </resources>

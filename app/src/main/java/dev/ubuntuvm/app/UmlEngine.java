@@ -60,6 +60,7 @@ final class UmlEngine implements AutoCloseable {
                 "seccomp=auto", "con=null", "con0=null,fd:1",
                 "uml_dir=" + directory.getAbsolutePath(), "umid=guest", "ubuntuvm.apps_token=" + appsToken));
         arguments.addAll(GuestRuntime.bootParameters(context));
+        if (GuestDisk.needsGrowth(disk)) arguments.add("ubuntuvm.grow_root=1");
         startup.throwIfCancelled();
         try {
             mediaCodec = new MediaCodecBridge();

@@ -22,7 +22,7 @@ import java.util.stream.Collectors;
 import java.util.zip.GZIPInputStream;
 
 final class GuestRuntime {
-    private static final long DISK_SIZE = 4L * 1024 * 1024 * 1024;
+    private static final long DISK_SIZE = 4L * GuestDisk.GIB;
 
     private GuestRuntime() {}
 
@@ -79,12 +79,13 @@ final class GuestRuntime {
 
     static synchronized File prepareDisk(Context context, StartupCancellation startup) throws IOException {
         startup.throwIfCancelled();
-        File directory = new File(context.getFilesDir(), "vm");
+        File file = GuestDisk.path(context);
+        File directory = file.getParentFile();
         Files.createDirectories(directory.toPath());
-        File file = new File(directory, "system.img");
+        Files.deleteIfExists(GuestDisk.restoreTemporary(context).toPath());
         if (file.exists()) return file;
 
-        File previousUmlDisk = new File(context.getFilesDir(), "uml/system.img");
+        File previousUmlDisk = GuestDisk.existing(context);
         if (previousUmlDisk.isFile()) {
             Files.move(previousUmlDisk.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE);
             return file;

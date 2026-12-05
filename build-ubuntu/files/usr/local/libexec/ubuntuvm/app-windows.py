@@ -16,6 +16,7 @@ import threading
 import time
 
 from gi.repository import Gio, GLib
+from file_transfer import list_files, receive_file, send_file
 
 
 ADDRESS = ("10.0.2.15", 5901)
@@ -37,6 +38,8 @@ DISPLAY_CONFIG = "org.gnome.Mutter.DisplayConfig"
 DISPLAY_CONFIG_PATH = "/org/gnome/Mutter/DisplayConfig"
 DISPLAY_CALL_TIMEOUT_MS = 15_000
 APP_ID = re.compile(r"[^\x00-\x20\x7f/]{1,255}\.desktop\Z")
+FILE_REQUESTS = {b"FILES\n": list_files, b"FILE_GET\n": send_file, b"FILE_PUT\n": receive_file}
+FILE_SLOTS = threading.BoundedSemaphore(2)
 
 
 def installed_apps():
@@ -316,6 +319,17 @@ class Request(socketserver.BaseRequestHandler):
                 if not hmac.compare_digest(auth, self.server.auth):
                     return
                 command = source.readline(512)
+                if command in FILE_REQUESTS:
+                    client.settimeout(60)
+                    if FILE_SLOTS.acquire(blocking=False):
+                        try:
+                            with client.makefile("rb") as payload:
+                                FILE_REQUESTS[command](client, payload)
+                        finally:
+                            FILE_SLOTS.release()
+                    else:
+                        client.sendall(b"\x01")
+                    return
             if command == b"LIST\n":
                 apps = installed_apps()
                 client.sendall(b"\x00" + struct.pack("!I", len(apps)))
@@ -334,7 +348,7 @@ class Request(socketserver.BaseRequestHandler):
             elif command.startswith(b"OPEN_GPU ") and command.endswith(b"\n"):
                 _, width, height, app_id = command[:-1].decode("utf-8").split(" ", 3)
                 self.open_gpu_window(int(width), int(height), app_id)
-        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        except (OSError, ValueError, EOFError, RuntimeError, subprocess.SubprocessError) as error:
             print(f"Application window request: {error}", file=sys.stderr, flush=True)
 
     def display_profile(self, arguments):

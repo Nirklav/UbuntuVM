@@ -42,6 +42,7 @@ public class MainActivity extends Activity {
     private TextView status;
     private Button stateAction;
     private Button guestAppsAction;
+    private Button diskAction;
     private Button startupLogAction;
     private ImageButton controls;
     private VmPanel panel;
@@ -180,6 +181,12 @@ public class MainActivity extends Activity {
         guestAppsAction.setTextColor(getColor(R.color.vm_accent));
         guestAppsAction.setOnClickListener(view -> startGuest(true));
         content.addView(guestAppsAction, new LinearLayout.LayoutParams(-2, -2));
+        diskAction = new Button(this, null, android.R.attr.borderlessButtonStyle);
+        diskAction.setAllCaps(false);
+        diskAction.setMinHeight(dp(48));
+        diskAction.setText(R.string.vm_disk_title);
+        diskAction.setOnClickListener(view -> DiskSettings.show(this));
+        content.addView(diskAction, new LinearLayout.LayoutParams(-2, -2));
         startupLogAction = new Button(this, null, android.R.attr.borderlessButtonStyle);
         startupLogAction.setAllCaps(false);
         startupLogAction.setMinHeight(dp(48));
@@ -240,6 +247,14 @@ public class MainActivity extends Activity {
     protected void onSaveInstanceState(Bundle outState) {
         super.onSaveInstanceState(outState);
         outState.putBoolean(IMMERSIVE, immersive);
+    }
+
+    @Override
+    protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (result == RESULT_OK && (request == DiskSettings.EXPORT_REQUEST || request == DiskSettings.RESTORE_REQUEST)) {
+            DiskSettings.onResult(this, request, data);
+        }
     }
 
     @Override
@@ -310,8 +325,8 @@ public class MainActivity extends Activity {
             return;
         }
         switch (state.phase()) {
-            case IDLE -> showLaunch(null);
-            case STARTING -> showStatus(state.detail(), 0, null);
+            case IDLE -> showLaunch(state.detail());
+            case STARTING, MAINTENANCE -> showStatus(state.detail(), 0, null);
             case READY -> {
                 updateClipboardFocus();
                 openDesktop();
@@ -330,6 +345,7 @@ public class MainActivity extends Activity {
         showStatus(detail, R.string.vm_start, () -> startGuest(false));
         launchBrand.setVisibility(View.VISIBLE);
         guestAppsAction.setVisibility(View.VISIBLE);
+        diskAction.setVisibility(View.VISIBLE);
     }
 
     private void showShortcutState(VmService.State state) {
@@ -353,6 +369,7 @@ public class MainActivity extends Activity {
                 showStatus(state.detail(), 0, null);
             }
             case STOPPING -> showStatus(getText(R.string.vm_stopping), 0, null);
+            case MAINTENANCE -> showStatus(state.detail(), 0, null);
             case READY -> showStatus(null, 0, null);
         }
         advanceShortcutPicker();
@@ -402,6 +419,7 @@ public class MainActivity extends Activity {
         keyboard.setVisibility(View.GONE);
         launchBrand.setVisibility(View.GONE);
         guestAppsAction.setVisibility(View.GONE);
+        diskAction.setVisibility(View.GONE);
         startupLogAction.setVisibility(View.GONE);
         status.setText(text);
         status.setVisibility(text == null || text.length() == 0 ? View.GONE : View.VISIBLE);
@@ -517,6 +535,7 @@ public class MainActivity extends Activity {
         };
         if (phase == VmService.Phase.READY) {
             opened.addCatalog(catalog);
+            opened.addAction(R.string.vm_share_ubuntu, () -> FileTransferActivity.browse(this));
             if (statePanel.getVisibility() == View.GONE) {
                 opened.addAction(keyboard.keyboardAction(), () -> desktop.post(keyboard::toggleKeyboard));
                 if (displayProfile != null) opened.addAction(R.string.vm_display_profiles, this::showDisplaySettings);

@@ -133,7 +133,11 @@ final class GuestApps {
         return DIACRITICS.matcher(decomposed).replaceAll("");
     }
 
-    private InputStream request(LocalSocket socket, String command) throws IOException {
+    LocalSocket connect() throws IOException {
+        return GuestRuntime.connect(path);
+    }
+
+    InputStream request(LocalSocket socket, String command) throws IOException {
         socket.getOutputStream().write((auth + command + "\n").getBytes(StandardCharsets.UTF_8));
         return socket.getInputStream();
     }
