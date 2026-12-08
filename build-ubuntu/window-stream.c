@@ -14,6 +14,7 @@
 #include <errno.h>
 #include <poll.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,10 +31,15 @@ enum { KEYCODE_COUNT = 256, DESKTOP_KEYCODE_RESERVE = 4 };
 enum { WINDOW_TEXT = 0x0100, WINDOW_TEXT_END = 0x0101, WINDOW_TEXT_REJECTED = 1 };
 
 typedef struct {
+    int left, right, top, bottom;
+} FrameExtents;
+
+typedef struct {
     Window window;
     Damage damage;
     int x, y, width, height;
     Visual *visual;
+    FrameExtents extents;
 } Layer;
 
 typedef struct {
@@ -42,6 +48,7 @@ typedef struct {
     xcb_connection_t *xcb;
     int drm, client, damage_event, input_lock;
     Atom clients, pid, active, close_window, state, maximized_vert, maximized_horz;
+    Atom gtk_frame_extents;
     const char *launch_id;
     Layer layers[MAX_LAYERS];
     unsigned count, buttons, pressed_count;
@@ -132,13 +139,19 @@ static void focus_window(Stream *s)
     if (s->main) root_message(s, s->main, s->active, 2, CurrentTime, 0, 0);
 }
 
-static void resize_window(Stream *s, unsigned width, unsigned height)
+static void resize_window(Stream *s, const Layer *base)
 {
     XWindowAttributes screen;
-    if (!s->main || !XGetWindowAttributes(s->display, s->root, &screen)) return;
-    if (width > (unsigned)screen.width) width = screen.width;
-    if (height > (unsigned)screen.height) height = screen.height;
-    XWindowChanges changes = { .width = width, .height = height };
+    if (!XGetWindowAttributes(s->display, s->root, &screen)) return;
+    int width = s->width, height = s->height;
+    if (width > screen.width) width = screen.width;
+    if (height > screen.height) height = screen.height;
+    /* Android requests the visible size. X11 sizes the surface including the shadow. */
+    int horizontal = base->extents.left + base->extents.right;
+    int vertical = base->extents.top + base->extents.bottom;
+    if (width > UINT16_MAX - horizontal) width = UINT16_MAX - horizontal;
+    if (height > UINT16_MAX - vertical) height = UINT16_MAX - vertical;
+    XWindowChanges changes = { .width = width + horizontal, .height = height + vertical };
     unsigned mask = CWWidth | CWHeight;
     if (!s->moved) mask |= CWX | CWY;
     XReconfigureWMWindow(s->display, s->main, DefaultScreen(s->display), mask, &changes);
@@ -157,6 +170,31 @@ static bool geometry(Stream *s, Window window, Layer *layer)
     *layer = (Layer) { .window = window, .visual = attr.visual, .x = layer->x, .y = layer->y,
                       .width = attr.width, .height = attr.height };
     return true;
+}
+
+static void crop_frame(Stream *s, Layer *base)
+{
+    unsigned long count;
+    unsigned long *values = property(s, base->window, s->gtk_frame_extents, XA_CARDINAL, &count);
+    if (!values) return;
+    if (count == 4 &&
+        values[0] <= INT16_MAX && values[0] < (unsigned)base->width &&
+        values[1] < (unsigned)base->width - values[0] &&
+        values[2] <= INT16_MAX && values[2] < (unsigned)base->height &&
+        values[3] < (unsigned)base->height - values[2]) {
+        FrameExtents extents = { values[0], values[1], values[2], values[3] };
+        base->extents = extents;
+        base->x += extents.left;
+        base->y += extents.top;
+        base->width -= extents.left + extents.right;
+        base->height -= extents.top + extents.bottom;
+    }
+    XFree(values);
+}
+
+static bool same_frame_extents(FrameExtents a, FrameExtents b)
+{
+    return a.left == b.left && a.right == b.right && a.top == b.top && a.bottom == b.bottom;
 }
 
 static bool transient_for_main(Stream *s, Window window)
@@ -194,12 +232,15 @@ static void update_layers(Stream *s, Layer *next, unsigned count)
             next[n].damage = old->damage;
             old->damage = None;
             if (n != i || old->x != next[n].x || old->y != next[n].y ||
-                old->width != next[n].width || old->height != next[n].height) s->dirty = true;
+                old->width != next[n].width || old->height != next[n].height ||
+                !same_frame_extents(old->extents, next[n].extents)) s->dirty = true;
             break;
         }
         if (!next[n].damage) {
             next[n].damage = XDamageCreate(s->display, next[n].window, XDamageReportNonEmpty);
-            XSelectInput(s->display, next[n].window, StructureNotifyMask);
+            long events = StructureNotifyMask;
+            if (next[n].window == s->main) events |= PropertyChangeMask;
+            XSelectInput(s->display, next[n].window, events);
             s->dirty = true;
         }
     }
@@ -223,7 +264,6 @@ static bool discover_windows(Stream *s)
             if (!XGetTransientForHint(s->display, clients[i], &parent) && owns_window(s, clients[i])) {
                 s->main = clients[i];
                 root_message(s, s->main, s->state, 0, s->maximized_vert, s->maximized_horz, 2);
-                resize_window(s, s->width, s->height);
                 break;
             }
         }
@@ -231,7 +271,13 @@ static bool discover_windows(Stream *s)
     Layer next[MAX_LAYERS];
     unsigned count = 0;
     bool listed = false;
-    if (s->main && geometry(s, s->main, &next[0])) count = 1;
+    if (s->main && geometry(s, s->main, &next[0])) {
+        crop_frame(s, &next[0]);
+        if (!s->moved || !s->count || !same_frame_extents(s->layers[0].extents, next[0].extents)) {
+            resize_window(s, &next[0]);
+        }
+        count = 1;
+    }
     for (unsigned long i = 0; i < size; i++) {
         Window window = clients[i];
         if (window == s->main) listed = true;
@@ -300,7 +346,8 @@ static bool composite_layers(Stream *s)
         Pixmap pixmap = XCompositeNameWindowPixmap(s->display, layer->window);
         Picture picture = XRenderCreatePicture(s->display, pixmap, format, 0, NULL);
         XRenderComposite(s->display, i ? PictOpOver : PictOpSrc, picture, None, s->picture,
-                         0, 0, 0, 0, layer->x - s->layers[0].x, layer->y - s->layers[0].y,
+                         layer->extents.left, layer->extents.top, 0, 0,
+                         layer->x - s->layers[0].x, layer->y - s->layers[0].y,
                          layer->width, layer->height);
         XRenderFreePicture(s->display, picture);
         XFreePixmap(s->display, pixmap);
@@ -626,13 +673,16 @@ static bool input(Stream *s, bool *pending)
         if (window) root_message(s, window, s->close_window, CurrentTime, 2, 0, 0);
         break;
     }
-    case 251:
+    case 251: {
         if (recv(s->client, data, sizeof(data), MSG_WAITALL) != sizeof(data) || data[5] != 1) return false;
-        s->width = read16(data + 1);
-        s->height = read16(data + 3);
-        if (s->width >= MIN_WIDTH && s->width <= MAX_WIDTH &&
-            s->height >= MIN_HEIGHT && s->height <= MAX_HEIGHT) resize_window(s, s->width, s->height);
+        unsigned width = read16(data + 1), height = read16(data + 3);
+        if (width >= MIN_WIDTH && width <= MAX_WIDTH && height >= MIN_HEIGHT && height <= MAX_HEIGHT) {
+            s->width = width;
+            s->height = height;
+            if (s->count) resize_window(s, &s->layers[0]);
+        }
         break;
+    }
     default:
         return false;
     }
@@ -668,6 +718,7 @@ static bool open_display(Stream *s)
     s->state = XInternAtom(s->display, "_NET_WM_STATE", False);
     s->maximized_vert = XInternAtom(s->display, "_NET_WM_STATE_MAXIMIZED_VERT", False);
     s->maximized_horz = XInternAtom(s->display, "_NET_WM_STATE_MAXIMIZED_HORZ", False);
+    s->gtk_frame_extents = XInternAtom(s->display, "_GTK_FRAME_EXTENTS", False);
     s->render_fence = XSyncCreateFence(s->display, s->root, False);
     XSelectInput(s->display, s->root, SubstructureNotifyMask);
     return true;
