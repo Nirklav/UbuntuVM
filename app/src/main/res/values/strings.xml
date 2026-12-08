@@ -1,18 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">UbuntuVM</string>
-    <string name="vm_controls">UbuntuVM controls</string>
+    <string name="vm_controls">Controls</string>
     <string name="vm_controls_close">Close controls</string>
     <string name="vm_controls_back">Back to controls</string>
     <string name="vm_controls_session">Session</string>
     <string name="vm_notification_channel">Ubuntu virtual machine</string>
     <string name="vm_notification_starting">Starting Ubuntu</string>
     <string name="vm_notification_running">Ubuntu is running</string>
-    <string name="vm_start">Start Ubuntu</string>
-    <string name="vm_starting">Starting Ubuntu…</string>
-    <string name="vm_preparing_disk">Preparing the Ubuntu disk…</string>
-    <string name="vm_booting">Booting Ubuntu…</string>
-    <string name="vm_starting_desktop">Starting the Ubuntu desktop…</string>
+    <string name="vm_start">Start</string>
+    <string name="vm_starting">Starting…</string>
+    <string name="vm_preparing_disk">Preparing the disk…</string>
+    <string name="vm_booting">Booting…</string>
+    <string name="vm_starting_desktop">Starting the desktop…</string>
     <string name="vm_integration">Guest integration</string>
     <string name="vm_integration_applying">Updating UbuntuVM services…</string>
     <string name="vm_integration_installed">Installed version %1$s</string>
@@ -20,8 +20,8 @@
     <string name="vm_integration_unsupported">Automatic integration updates require the UbuntuVM Ubuntu 24.04 GNOME guest.</string>
     <string name="vm_integration_unknown">Guest integration version unavailable.</string>
     <string name="vm_startup_log">Startup log</string>
-    <string name="vm_stopping">Shutting down Ubuntu…</string>
-    <string name="vm_connecting">Connecting to UbuntuVM…</string>
+    <string name="vm_stopping">Shutting down…</string>
+    <string name="vm_connecting">Connecting…</string>
     <string name="vm_service_unavailable">Couldn’t connect to UbuntuVM.</string>
     <string name="vm_start_failed">Couldn’t start Ubuntu.</string>
     <string name="vm_requires_arm64">UbuntuVM requires an ARM64 Android device.</string>
@@ -36,7 +36,7 @@
     <string name="vm_connecting_desktop">Connecting to the desktop…</string>
     <string name="vm_desktop_unavailable">Couldn’t display the Ubuntu desktop.</string>
     <string name="vm_reconnect">Reconnect desktop</string>
-    <string name="vm_guest_apps">Ubuntu apps</string>
+    <string name="vm_guest_apps">Apps</string>
     <string name="vm_guest_apps_description">Open in a separate window</string>
     <string name="vm_guest_apps_search">Search apps</string>
     <string name="vm_guest_apps_no_matches">No matching apps.</string>
@@ -87,12 +87,12 @@
     <string name="vm_hide_bars">Hide system bars</string>
     <string name="vm_minimize">Minimize app</string>
     <string name="vm_cancel_startup">Cancel startup</string>
-    <string name="vm_shutdown_menu">Shut down Ubuntu…</string>
-    <string name="vm_shutdown_title">Shut down Ubuntu?</string>
-    <string name="vm_shutdown_message">Save any open work in Ubuntu before shutting down.</string>
+    <string name="vm_shutdown_menu">Shut down…</string>
+    <string name="vm_shutdown_title">Shut down the virtual machine?</string>
+    <string name="vm_shutdown_message">Save any open work before shutting down.</string>
     <string name="vm_shutdown">Shut down</string>
     <string name="cancel">Cancel</string>
-    <string name="vm_share_ubuntu">Share Ubuntu files</string>
+    <string name="vm_share_ubuntu">Share files</string>
     <string name="vm_share_import">Copy to Ubuntu</string>
     <string name="vm_share_start_import">Start Ubuntu and copy</string>
     <string name="vm_share_invalid">Choose a file when sharing to UbuntuVM.</string>
@@ -117,7 +117,7 @@
     <string name="vm_share_empty">%1$s is empty.</string>
     <string name="vm_share_failed">Couldn’t copy the Ubuntu file.</string>
     <string name="vm_share_list_failed">Couldn’t open the Ubuntu folder.</string>
-    <string name="vm_disk_title">Ubuntu disk</string>
+    <string name="vm_disk_title">Disk</string>
     <string name="vm_disk_size">Ubuntu disk · %1$s GiB</string>
     <string name="vm_disk_missing">No Ubuntu disk</string>
     <string name="vm_disk_grow">Expand disk</string>

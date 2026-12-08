@@ -55,7 +55,7 @@ For final use, build the release APK with the existing Android debug keystore. T
     "-Pandroid.injected.signing.key.password=android"
 ```
 
-Install `app/build/outputs/apk/debug/app-debug.apk` on an ARM64 device running Android 11 or later and select **Start Ubuntu**. On first launch, the app extracts the disk image, boots Ubuntu, and opens the Ubuntu GNOME session on Xorg. The Ubuntu disk is saved between sessions.
+Install `app/build/outputs/apk/debug/app-debug.apk` on an ARM64 device running Android 11 or later and select **Start**. On first launch, the app extracts the disk image, boots Ubuntu, and opens the Ubuntu GNOME session on Xorg. The Ubuntu disk is saved between sessions.
 
 The app keeps its `dev.ubuntuvm.app` application ID and uses the existing disk at `files/vm/system.img`. If an earlier combined build created only `files/uml/system.img`, UbuntuVM moves that disk to `files/vm/system.img`. If both disks exist, UbuntuVM opens `files/vm/system.img` and leaves the other disk at `files/uml/system.img`.
 
@@ -63,7 +63,7 @@ The Android UML services build uses the standalone `contrib/vhost-user-gpu` code
 
 ## Update an existing Ubuntu disk
 
-Shut down Ubuntu, install the new APK over your existing UbuntuVM installation, then choose **Start Ubuntu**. On UbuntuVM's Ubuntu 24.04 GNOME disks, the app installs the integration package bundled with the APK before starting the desktop. The guest keeps its disk, home directory, installed apps, and locally edited package configuration. The package updates the UbuntuVM display, input, networking, app-window, file transfer and Firefox integration together. It installs required bundled dependencies offline when missing. Ubuntu and application updates still use APT as usual.
+Shut down Ubuntu, install the new APK over your existing UbuntuVM installation, then choose **Start**. On UbuntuVM's Ubuntu 24.04 GNOME disks, the app installs the integration package bundled with the APK before starting the desktop. The guest keeps its disk, home directory, installed apps, and locally edited package configuration. The package updates the UbuntuVM display, input, networking, app-window, file transfer and Firefox integration together. It installs required bundled dependencies offline when missing. Ubuntu and application updates still use APT as usual.
 
 UbuntuVM systemd defaults live under `/usr/lib/systemd/system`. An update moves recognized stock units out of `/etc/systemd/system` and keeps local full-unit overrides, masks, and drop-ins there. Full-unit overrides take precedence over the updated defaults. Use `sudo systemctl edit <unit>` to customize individual settings and receive future changes to the rest of the unit.
 
@@ -89,19 +89,19 @@ Copy and paste plain text normally between Android, the Ubuntu desktop, and sepa
 
 In an Android app, select one or more files, choose **Share**, then select **UbuntuVM**. Confirm the copy. UbuntuVM can start Ubuntu for you and saves the files in `~/Downloads/Android`. When a filename already exists, UbuntuVM adds a numeric suffix to the new copy.
 
-To send a file to Android, open the UbuntuVM controls panel and choose **Share Ubuntu files**. Browse the Ubuntu home folder and tap a file to open the Android share sheet. File exchange uses the current integration on UbuntuVM Ubuntu 24.04 GNOME disks.
+To send a file to Android, open the UbuntuVM controls panel and choose **Share files**. Browse the Ubuntu home folder and tap a file to open the Android share sheet. File exchange uses the current integration on UbuntuVM Ubuntu 24.04 GNOME disks.
 
 ## Expand, export, or restore the Ubuntu disk
 
-Shut down Ubuntu and open **Ubuntu disk** on the start screen. The menu shows the disk's capacity. **Expand disk** increases that capacity and Ubuntu grows its filesystem during the next boot. The image uses additional Android storage as Ubuntu writes data.
+Shut down Ubuntu and open **Disk** on the start screen. The menu shows the disk's capacity. **Expand disk** increases that capacity and Ubuntu grows its filesystem during the next boot. The image uses additional Android storage as Ubuntu writes data.
 
 **Export backup** saves the entire disk as a compressed `.img.gz` file to the Android location you choose. **Restore backup** checks and stages an UbuntuVM backup from the Android file picker. The next start boots the staged disk and commits the restore when Ubuntu reaches the desktop. If that boot fails or is interrupted, the following start uses the previous disk. Keep enough free space on Android for both images until the restore completes.
 
 ## Open an Ubuntu app in its own window
 
-Choose **Ubuntu apps** on the UbuntuVM start screen to start Ubuntu and open the app list. If Ubuntu is running, open the controls panel at the right edge and choose **Ubuntu apps**. Search for an app by name or desktop entry ID and tap it to start it in its own Android task. UbuntuVM requests a resizable window where Android supports it, including in DeX. If One UI opens the app full screen, open **Recents**, tap the icon above its card, and choose **Open in pop-up view**.
+Choose **Apps** on the UbuntuVM start screen to start Ubuntu and open the app list. If Ubuntu is running, open the controls panel at the right edge and choose **Apps**. Search for an app by name or desktop entry ID and tap it to start it in its own Android task. UbuntuVM requests a resizable window where Android supports it, including in DeX. If One UI opens the app full screen, open **Recents**, tap the icon above its card, and choose **Open in pop-up view**.
 
-To pin an app icon, tap **+** next to an app in **Ubuntu apps** and confirm in your launcher. In launchers that offer shortcuts in the widget picker, you can also select **Ubuntu app shortcut** and choose an app. The launcher displays the app name and icon on the Home screen. Tap the icon to open the app in its own window. UbuntuVM starts Ubuntu automatically when needed or uses the current session and brings an existing app window forward.
+To pin an app icon, tap **+** next to an app in **Apps** and confirm in your launcher. In launchers that offer shortcuts in the widget picker, you can also select **Ubuntu app shortcut** and choose an app. The launcher displays the app name and icon on the Home screen. Tap the icon to open the app in its own window. UbuntuVM starts Ubuntu automatically when needed or uses the current session and brings an existing app window forward.
 
 UbuntuVM uses its own icon when the guest cannot supply an app icon.
 
