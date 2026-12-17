@@ -13,6 +13,8 @@ typedef struct UmlScanoutImage {
     GLuint texture, sibling;
     uint32_t handle, width, height;
     bool published;
+    bool retry_import;
+    gint64 retry_after;
 } UmlScanoutImage;
 
 typedef struct UmlHardwareSlot {
@@ -78,8 +80,10 @@ static void uml_virgl_retire_image(UmlScanoutImage *image)
         if (gl->images[i] == image) gl->images[i] = NULL;
     }
     glDeleteTextures(1, &image->sibling);
+    image->sibling = 0;
     AHardwareBuffer_release(image->buffer);
     image->buffer = NULL;
+    image->published = false;
 }
 
 static void uml_virgl_destroy_image(void *opaque)
@@ -132,7 +136,7 @@ static bool uml_virgl_rotate_image(UmlScanoutImage *image)
     if (glGetError() != GL_NO_ERROR) goto fail;
     eglDestroyImageKHR(gl->display, native);
     glDeleteTextures(1, &image->sibling);
-    AHardwareBuffer_release(image->buffer);
+    if (image->buffer) AHardwareBuffer_release(image->buffer);
     image->buffer = buffer;
     image->sibling = sibling;
     image->published = false;
@@ -149,28 +153,37 @@ fail:
 static bool uml_virgl_before_write(void *opaque, bool retire)
 {
     UmlScanoutImage *image = opaque;
-    if (!image->buffer) return true;
-    if (!image->published && !retire) return true;
+    UmlVirgl *gl = image->gl;
+    unsigned index = 0;
+    bool retry = !image->buffer;
+    if (retry) {
+        /* Shader image bindings and implicit MSAA can bypass future write
+         * guards. Retirement is permanent even if we were already detached. */
+        if (retire) image->retry_import = false;
+        if (!image->retry_import) return true;
+        gint64 now = g_get_monotonic_time();
+        if (now < image->retry_after) return true;
+        image->retry_after = now + G_USEC_PER_SEC;
+        while (index < ARRAY_SIZE(gl->images) && gl->images[index]) index++;
+        if (index == ARRAY_SIZE(gl->images)) return true;
+    } else if (!image->published && !retire) {
+        return true;
+    }
 
     GLint read, texture;
     GLuint fbo = 0;
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
     glGenFramebuffers(1, &fbo);
-    if (!fbo) return false;
+    if (!fbo) return retry;
     glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
     glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                           GL_TEXTURE_2D, image->sibling, 0);
+                           GL_TEXTURE_2D, retry ? image->texture : image->sibling, 0);
     glBindTexture(GL_TEXTURE_2D, image->texture);
     bool ok = glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE &&
               glGetError() == GL_NO_ERROR;
-    if (ok && !retire && uml_virgl_rotate_image(image)) {
-        glBindTexture(GL_TEXTURE_2D, texture);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, read);
-        glDeleteFramebuffers(1, &fbo);
-        return true;
-    }
-    if (ok) {
+    bool imported = ok && !retire && uml_virgl_rotate_image(image);
+    if (ok && !imported && !retry) {
         glBindTexture(GL_TEXTURE_2D, image->texture);
         glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, 0, 0, image->width, image->height, 0);
         ok = glGetError() == GL_NO_ERROR;
@@ -178,9 +191,21 @@ static bool uml_virgl_before_write(void *opaque, bool retire)
     glBindTexture(GL_TEXTURE_2D, texture);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, read);
     glDeleteFramebuffers(1, &fbo);
-    if (ok) {
-        image->gl->detached++;
+    if (retry) {
+        /* Failed retries leave the private texture writable. The resource
+         * still owns its original VirGL name and destruction callback. */
+        if (imported) {
+            gl->images[index] = image;
+            gl->detached--;
+            image->retry_import = false;
+        }
+        return true;
+    }
+    if (ok && !imported) {
+        gl->detached++;
         uml_virgl_retire_image(image);
+        image->retry_import = !retire;
+        image->retry_after = 0;
     }
     return ok;
 }

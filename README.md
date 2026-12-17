@@ -160,6 +160,8 @@ The UML supervisor starts the ARM64 kernel, attaches the guest Ethernet socket d
 
 During a mode change the graphics service can import two sets of three EGLImages while keeping at most three desktop frames outstanding. If the guest starts writing to a displayed texture, the service preserves its pixels in a replacement buffer before allowing the write. It can reuse an orphaned buffer once Android releases it. A direct submission can therefore involve a GPU copy. If replacement fails, the write guard can still detach the texture and use the copy path.
 
+After a temporary detachment, the next guarded write tries to restore EGLImage storage from the private texture. Further attempts are limited to once per second per resource. Shader image bindings and implicit multisampling can bypass the write guard, so those resources stay on the copy path for the rest of their lifetime.
+
 UbuntuVM starts the UML desktop with 4 GiB of guest RAM and four virtual CPUs. If UML falls back to ptrace, it runs with one CPU. The management console requests an orderly shutdown through the guest's `/sbin/poweroff`.
 
 ### Firefox graphics and video on UML
