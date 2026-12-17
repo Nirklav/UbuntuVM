@@ -4,6 +4,8 @@ UbuntuVM is a standalone Android app that runs Ubuntu with the GNOME desktop loc
 
 An Android foreground service manages UML. On a disk built with virtio-gpu support, Xorg drives the virtual display and UML sends changed pixels through a shared framebuffer. TigerVNC forwards keyboard and pointer events to X11 and also sends frames on older disks. Ubuntu accesses the internet through libslirp and receives the current time and available IPv4 DNS servers from Android at boot.
 
+Guest integration 6 loads `input-only.so` in `ubuntuvm-input.service` to suppress TigerVNC's XDamage subscription. Without it, TigerVNC 1.16 reads changed screen regions even when the RFB client only needs input and clipboard events. Keep this library scoped to that service. When updating TigerVNC, check that dragging on the GNOME desktop no longer generates repeated full-screen `TRANSFER_FROM_HOST_3D` commands from Xorg. Initial capture when the screen size changes can still trigger readback.
+
 ## Build
 
 - Android SDK Platform 36.1, Build Tools 36.0.0, and JDK 17 or later.
