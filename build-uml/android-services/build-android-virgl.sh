@@ -34,5 +34,6 @@ unpack https://archive.ubuntu.com/ubuntu/pool/main/v/virglrenderer/virglrenderer
 sed -i '0,/^#if DETECT_OS_ANDROID$/s//#undef DETECT_OS_ANDROID\n#define DETECT_OS_ANDROID 0\n\n&/' \
     virglrenderer-1.3.0/src/mesa/util/os_misc.c
 patch -d virglrenderer-1.3.0 -p1 < "$script_dir/virgl-adreno-blend.patch"
+patch -d virglrenderer-1.3.0 -p1 < "$script_dir/virgl-scanout.patch"
 # The UML graphics service supplies its own EGL contexts on Android.
 build virglrenderer-1.3.0 -Dplatforms=[]

@@ -1,0 +1,212 @@
+--- a/src/virglrenderer.h
++++ b/src/virglrenderer.h
+@@ -277,6 +277,11 @@
+ 
+ VIRGL_EXPORT int virgl_renderer_resource_create(struct virgl_renderer_resource_create_args *args, struct iovec *iov, uint32_t num_iovs);
+ VIRGL_EXPORT int virgl_renderer_resource_import_eglimage(struct virgl_renderer_resource_create_args *args, void *image);
++/* Android scanout. A write may orphan the EGLImage. Final destruction
++ * can occur after guest unref, while a context still holds a surface. */
++#define VIRGL_ANDROID_SCANOUT 1
++VIRGL_EXPORT void virgl_renderer_watch_scanout(uint32_t handle, void *data,
++    bool (*write)(void *, bool), void (*destroy)(void *));
+ VIRGL_EXPORT void virgl_renderer_resource_unref(uint32_t res_handle);
+ 
+ VIRGL_EXPORT void virgl_renderer_resource_set_priv(uint32_t res_handle, void *priv);
+--- a/src/vrend/vrend_renderer.h
++++ b/src/vrend/vrend_renderer.h
+@@ -85,6 +85,9 @@
+    uint32_t map_info;
+ 
+    GLuint gl_id;
++   void *scanout;
++   bool (*scanout_write)(void *, bool);
++   void (*scanout_destroy)(void *);
+    GLenum target;
+ 
+    GLuint tbo_tex_id;/* tbos have two ids to track */
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -135,6 +135,16 @@
+    return virgl_renderer_resource_create_internal(args, NULL, 0, image);
+ }
+ 
++void virgl_renderer_watch_scanout(uint32_t handle, void *data,
++                                   bool (*write)(void *, bool), void (*destroy)(void *))
++{
++   struct virgl_resource *res = virgl_resource_lookup(handle);
++   struct vrend_resource *gr = (struct vrend_resource *)res->pipe_resource;
++   gr->scanout = data;
++   gr->scanout_write = write;
++   gr->scanout_destroy = destroy;
++}
++
+ void virgl_renderer_resource_set_priv(uint32_t res_handle, void *priv)
+ {
+    struct virgl_resource *res = virgl_resource_lookup(res_handle);
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -2305,6 +2305,22 @@
+    glWaitSync(sync, 0, GL_TIMEOUT_IGNORED);
+    glDeleteSync(sync);
+ }
++/* Guard actual destinations, including references retained after unref.
++ * Shader image bindings and implicit MSAA may write outside ordinary
++ * draw/clear lifetime, so remove them from direct presentation up front. */
++static bool scanout_write(struct vrend_resource *res, bool retire)
++{
++   return !res->scanout || res->scanout_write(res->scanout, retire);
++}
++
++static bool scanout_draw(struct vrend_sub_context *sub)
++{
++   for (unsigned i = 0; i < sub->nr_cbufs; ++i)
++      if (sub->surf[i] && !scanout_write(sub->surf[i]->texture, false))
++         return false;
++   return !sub->zsurf || scanout_write(sub->zsurf->texture, false);
++}
++
+ 
+ int vrend_create_surface(struct vrend_context *ctx,
+                          uint32_t handle, struct vrend_resource *res,
+@@ -2314,6 +2330,9 @@
+ {
+    struct vrend_surface *surf;
+    uint32_t ret_handle;
++   if (nr_samples && !scanout_write(res, true))
++      return EINVAL;
++
+ 
+    surf = CALLOC_STRUCT(vrend_surface);
+    if (!surf)
+@@ -3813,6 +3832,8 @@
+          return EINVAL;
+       }
+ 
++      if (!scanout_write(res, true))
++         return EINVAL;
+       if (has_bit(res->storage_bits, VREND_STORAGE_GL_TEXTURE)) {
+          uint16_t first_layer = layers_or_offset & 0xffff;
+          uint16_t last_layer = (layers_or_offset >> 16) & 0xffff;
+@@ -4807,6 +4828,8 @@
+    if (ctx->ctx_switch_pending)
+       vrend_finish_context_switch(ctx);
+ 
++   if (!scanout_draw(sub_ctx))
++      return;
+    vrend_update_frontface_state(sub_ctx);
+    if (sub_ctx->stencil_state_dirty)
+       vrend_update_stencil_state(sub_ctx);
+@@ -4867,6 +4890,8 @@
+ {
+    GLenum format, type;
+ 
++   if (!scanout_write(res, false))
++      return EINVAL;
+    enum virgl_formats fmt = res->base.format;
+    format = tex_conv_table[fmt].glformat;
+    type = tex_conv_table[fmt].gltype;
+@@ -4912,6 +4937,8 @@
+       return;
+    }
+ 
++   if (!scanout_write(surf->texture, false))
++      return;
+    if (!vrend_format_can_render(surf->format) &&
+        !vrend_format_is_ds(surf->format)) {
+       vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_FORMAT,
+@@ -5933,6 +5960,8 @@
+    if (ctx->ctx_switch_pending)
+       vrend_finish_context_switch(ctx);
+ 
++   if (!scanout_draw(sub_ctx))
++      return EINVAL;
+    vrend_update_frontface_state(sub_ctx);
+    if (ctx->sub->stencil_state_dirty)
+       vrend_update_stencil_state(sub_ctx);
+@@ -8665,7 +8694,9 @@
+    const bool format_can_texture_storage = has_feature(feat_texture_storage) &&
+         (tex_conv_table[format].flags & VIRGL_TEXTURE_CAN_TEXTURE_STORAGE);
+ 
+-   if (format_can_texture_storage)
++   /* Mutable texture names let Android detach a displayed EGLImage
++    * without invalidating surfaces or creating immutable aliases. */
++   if (format_can_texture_storage && !image_oes)
+       gr->storage_bits |= VREND_STORAGE_GL_IMMUTABLE;
+ 
+    if (!image_oes) {
+@@ -8820,6 +8851,6 @@
+    }
+ 
+-   if (!format_can_texture_storage) {
++   if (!has_bit(gr->storage_bits, VREND_STORAGE_GL_IMMUTABLE)) {
+       glTexParameteri(gr->target, GL_TEXTURE_BASE_LEVEL, 0);
+       glTexParameteri(gr->target, GL_TEXTURE_MAX_LEVEL, pr->last_level);
+    }
+@@ -8901,6 +8932,8 @@
+ 
+ void vrend_renderer_resource_destroy(struct vrend_resource *res)
+ {
++   if (res->scanout)
++      res->scanout_destroy(res->scanout);
+    if (has_bit(res->storage_bits, VREND_STORAGE_GL_TEXTURE)) {
+       glDeleteTextures(1, &res->gl_id);
+    } else if (has_bit(res->storage_bits, VREND_STORAGE_GL_BUFFER)) {
+@@ -9279,6 +9312,8 @@
+ {
+    void *data;
+ 
++   if (!scanout_write(res, false))
++      return EINVAL;
+    if ((is_only_bit(res->storage_bits, VREND_STORAGE_GUEST_MEMORY) ||
+        has_bit(res->storage_bits, VREND_STORAGE_HOST_SYSTEM_MEMORY)) && res->iov) {
+       return vrend_copy_iovec(iov, num_iovs, info->offset,
+@@ -9339,7 +9374,11 @@
+          need_temp = true;
+       }
+ 
+-      if (vrend_state.use_gles && vrend_format_is_bgra(res->base.format))
++      /* RGBX collapse mutates packed rows. Gather strided guest pixels
++       * into private storage even for a single, non-inverted iovec. */
++      if (vrend_state.use_gles &&
++          (vrend_format_is_bgra(res->base.format) ||
++           vrend_resource_get_internal_format_override(res) != GL_NONE))
+          need_temp = true;
+ 
+       if (vrend_state.use_core_profile == true &&
+@@ -10678,6 +10717,8 @@
+       vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, dst_handle);
+       return;
+    }
++   if (!scanout_write(dst_res, false))
++      return;
+ 
+    if (!resource_contains_box(src_res, src_box, src_level)) {
+       vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_CMD_BUFFER, src_handle);
+@@ -10714,6 +10755,10 @@
+    if (dst_res->egl_image)
+       comp_flags ^= VREND_COPY_COMPAT_FLAG_ONE_IS_EGL_IMAGE;
+ 
++   /* Imported and detached RGB8 scanouts have no owned egl_image.
++    * Copying their bits directly to or from RGBA8 is invalid. */
+    if (has_feature(feat_copy_image) &&
++       vrend_resource_get_internal_format_override(src_res) ==
++          vrend_resource_get_internal_format_override(dst_res) &&
+        format_is_copy_compatible(src_res->base.format,dst_res->base.format, comp_flags) &&
+        src_res->base.nr_samples == dst_res->base.nr_samples) {
+@@ -11209,6 +11254,8 @@
+       vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, dst_handle);
+       return;
+    }
++   if (!scanout_write(dst_res, false))
++      return;
+ 
+    if (ctx->in_error)
+       return;
+@@ -11281,5 +11328,7 @@
+     * must have it applied manually in a shader, i.e. require following the
+     * vrend_renderer_blit_int() path. */
+    bool eglimage_copy_compatible =
++      vrend_resource_get_internal_format_override(src_res) ==
++         vrend_resource_get_internal_format_override(dst_res) &&
+       !(vrend_resource_needs_srgb_decode(src_res, info->src.format) ||
+         vrend_resource_needs_srgb_encode(dst_res, info->dst.format));

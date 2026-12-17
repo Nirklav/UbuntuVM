@@ -482,7 +482,7 @@ diff --git a/contrib/vhost-user-gpu/virgl.c b/contrib/vhost-user-gpu/virgl.c
      args.nr_samples = c3d.nr_samples;
      args.flags = c3d.flags;
 -    virgl_renderer_resource_create(&args, NULL, 0);
-+    if (virgl_renderer_resource_create(&args, NULL, 0)) {
++    if (uml_virgl_create_resource(g, &args)) {
 +        cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
 +    }
  }
@@ -609,12 +609,13 @@ diff --git a/contrib/vhost-user-gpu/virgl.c b/contrib/vhost-user-gpu/virgl.c
 diff --git a/contrib/vhost-user-gpu/virgl.h b/contrib/vhost-user-gpu/virgl.h
 --- a/contrib/vhost-user-gpu/virgl.h
 +++ b/contrib/vhost-user-gpu/virgl.h
-@@ -23,4 +23,13 @@
+@@ -23,4 +23,14 @@
  void vg_virgl_update_cursor_data(VuGpu *g, uint32_t resource_id,
                                   gpointer data);
  
 +#ifdef UBUNTUVM_UML_VIRGL
 +#include <virglrenderer.h>
++int uml_virgl_create_resource(VuGpu *gpu, struct virgl_renderer_resource_create_args *args);
 +void uml_virgl_schedule_poll(VuGpu *gpu);
 +void uml_virgl_clear_scanout(VuGpu *gpu, uint32_t resource);
 +uint32_t uml_virgl_set_scanout(VuGpu *gpu, const struct virtio_gpu_set_scanout *request);

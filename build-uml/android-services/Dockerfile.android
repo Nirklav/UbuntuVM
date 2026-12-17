@@ -16,7 +16,7 @@ RUN apt-get update \
 COPY android-aarch64.ini /opt/android-aarch64.ini
 COPY build-android-dependencies.sh /opt/build-android-dependencies.sh
 RUN sh /opt/build-android-dependencies.sh
-COPY build-android-virgl.sh virgl-adreno-blend.patch /opt/
+COPY build-android-virgl.sh virgl-adreno-blend.patch virgl-scanout.patch /opt/
 RUN sh /opt/build-android-virgl.sh
 
 FROM dependencies AS qemu-source

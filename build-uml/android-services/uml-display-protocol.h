@@ -17,11 +17,13 @@ enum {
     UML_DISPLAY_WINDOW_COUNT = 3,
     UML_DISPLAY_HARDWARE_FRAME = -1,
     UML_DISPLAY_NEW_BUFFER = 1,
+    UML_DISPLAY_FLIP_Y = 2,
 };
 
 /* UFB2 retains UFB1's memfd and eight big-endian frame words. A hardware
  * frame replaces x/y/w/h with -1, pool generation, slot, flags. It carries
- * an acquire fence fd and, on first use of a slot, a separate AHB packet.
+ * an acquire fence fd and, for a new or replaced slot, a separate AHB packet.
+ * FLIP_Y requests vertical reflection of the entire buffer at presentation.
  * RELEASE is a packet of three big-endian words (type, generation, slot)
  * with an optional release fence fd. The one-byte ACK still protects the
  * cursor in the memfd, independently of the hardware buffer's lifetime. */

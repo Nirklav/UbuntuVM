@@ -14,7 +14,9 @@ The graphics backend defers GPU pixel readback while no client is connected to t
 flowchart TD
     A["GNOME desktop / Xorg"] --> B["Mesa → virtio-gpu → vhost-user"]
     B --> C["VirGL → Android EGL / GLES"]
-    C -->|Hardware display path| D["GPU copy to AHardwareBuffer"]
+    C -->|Full desktop scanout| D["EGLImage backed by AHardwareBuffer"]
+    C -->|Windows and desktop fallback| B2["GPU copy to AHardwareBuffer"]
+    B2 --> E
     D --> E["SurfaceControl"]
     C -->|Desktop fallback| F["glReadPixels → Pixman → memfd"]
     F --> G["ANativeWindow → TextureView"]
@@ -29,19 +31,25 @@ flowchart TD
     SF --> Z["Screen"]
 ```
 
-**Desktop.** VirGL executes graphics commands through Android EGL and GLES. `glBlitFramebuffer` copies the changed region from the VirGL texture into one of three hardware buffers. The socket carries buffer descriptors and acquire fences. The app passes the buffer to `SurfaceControl`, and the release fence signals when the buffer can be reused. When VirGL falls back to shared memory, `glReadPixels` reads pixels back to the CPU, Pixman copies them to `memfd`, and Android copies the changed region into `ANativeWindow`. The virtio-gpu mode without 3D acceleration uses the same shared-memory path and requires no GPU readback. The desktop's RFB connection to Xorg handles input and the clipboard. Older guest disks with `Xtigervnc` also send desktop frames over RFB. [VirGL display path](build-uml/android-services/uml-virgl.inc.c#L129) · [Shared memory](build-uml/android-services/uml-framebuffer.inc.c#L115) · [Android display path](build-uml/framebuffer.c#L238) · [RFB session](app/src/main/java/dev/ubuntuvm/app/RfbSession.java#L108) · [X server startup](build-ubuntu/files/usr/local/libexec/ubuntuvm/display.sh)
+**Desktop.** VirGL can render directly into an Android hardware buffer through an EGLImage. For cropped or incompatible desktop resources, `glBlitFramebuffer` copies the changed region into a separate hardware buffer. The socket carries buffer descriptors and acquire fences. The app passes the buffer to `SurfaceControl`, and the release fence signals when the buffer can be reused. When VirGL falls back to shared memory, `glReadPixels` reads pixels back to the CPU, Pixman copies them to `memfd`, and Android copies the changed region into `ANativeWindow`. The virtio-gpu mode without 3D acceleration uses the same shared-memory path and requires no GPU readback. The desktop's RFB connection to Xorg handles input and the clipboard. Older guest disks with `Xtigervnc` also send desktop frames over RFB. [VirGL display path](build-uml/android-services/uml-virgl.inc.c) · [Shared memory](build-uml/android-services/uml-framebuffer.inc.c#L115) · [Android display path](build-uml/framebuffer.c#L238) · [RFB session](app/src/main/java/dev/ubuntuvm/app/RfbSession.java#L108) · [X server startup](build-ubuntu/files/usr/local/libexec/ubuntuvm/display.sh)
 
 **Individual windows.** The new guest image supports up to three Xorg display streams through VirGL and `AHardwareBuffer`. If all hardware slots are in use, the app launches in a separate X11 session with `Xtigervnc` and Openbox. Older guest images and incompatible apps also use this mode. Its RFB stream reaches Android through a Python relay and libslirp. `RfbSession` converts raw pixels in Java, updates the `Bitmap`, and requests a redraw. Sending a full `1600 × 900` window at 60 frames per second would require **346 MB/s** of RAW payload. Actual traffic depends on the size of the changed regions. [Window broker](build-ubuntu/files/usr/local/libexec/ubuntuvm/app-windows.py) · [Socket routing](build-uml/android-services/uml-network.c#L194) · [RFB session](app/src/main/java/dev/ubuntuvm/app/RfbSession.java)
 
 ## Optimization Priorities
 
-For standard APK installations, keep UML and the current `VirGL → AHardwareBuffer → SurfaceFlinger` path. AVF with a custom kernel is worth investigating on a managed device with the required permissions. Consider removing `glBlitFramebuffer` if measurements show that this GPU copy contributes noticeably to frame latency. [AVF permissions in AOSP](https://android.googlesource.com/platform/packages/modules/Virtualization/+/refs/heads/main/android/android.system.virtualmachine.res/AndroidManifest.xml)
+For standard APK installations, keep UML and the current `VirGL → AHardwareBuffer → SurfaceFlinger` path. AVF with a custom kernel is worth investigating on a managed device with the required permissions. [AVF permissions in AOSP](https://android.googlesource.com/platform/packages/modules/Virtualization/+/refs/heads/main/android/android.system.virtualmachine.res/AndroidManifest.xml)
 
 ### 1. Defer GPU Readback Until Desktop Frame Publication
 
-While the desktop is disconnected, VirGL records whether the scanout has changed and skips desktop readback. Individual app windows continue to use their own hardware buffer pools. Reconnecting or switching to shared memory requests a full frame. For subsequent software frames, the backend combines the regions from `RESOURCE_FLUSH` commands into a bounding box and reads that area when the client is ready for a frame. Cursor-only updates skip readback. [Frame publication](build-uml/android-services/uml-framebuffer.inc.c#L129) · [`FLUSH` handling](build-uml/android-services/uml-virgl.inc.c#L462)
+While the desktop is disconnected, VirGL records whether the scanout has changed and skips desktop readback. Individual app windows continue to use their own hardware buffer pools. Reconnecting or switching to shared memory requests a full frame. For subsequent software frames, the backend combines the regions from `RESOURCE_FLUSH` commands into a bounding box and reads that area when the client is ready for a frame. Cursor-only updates skip readback. [Frame publication](build-uml/android-services/uml-framebuffer.inc.c#L129) · [`FLUSH` handling](build-uml/android-services/uml-virgl.inc.c)
 
-### 2. Reuse the AHardwareBuffer Display Path for Individual Windows
+### 2. Render Directly into Desktop Hardware Buffers
+
+The Android graphics service imports up to three single-level, single-sample BGRX or RGBX 2D render targets with the VirGL scanout flag. For a full-size scanout at the origin, the service sends the original buffer and an acquire fence. Android reflects the image vertically when the resource orientation requires it. A release fence makes the buffer writable again.
+
+The [renderer patch](build-uml/android-services/virgl-scanout.patch) checks destinations before draws, clears, transfers, copies and blits. If the guest writes before release, the service copies the old pixels once into private storage under the same texture name. This preserves partial updates and lets the compositor retain the original buffer until a replacement arrives. The resource then uses the GPU copy path for its remaining lifetime. The same safeguard applies if a disconnect loses the release fence. Shader image bindings and implicit multisampling also retire the direct resource. Workloads that continuously update a single front buffer may see little benefit. Device verification and performance measurements are pending.
+
+### 3. Reuse the AHardwareBuffer Display Path for Individual Windows
 
 On a Galaxy SM-F971B with an Adreno 840, the probe confirmed that the resource for an obscured `320 × 240` X11 window could pass through DRI3 and VirGL, be copied into an `AHardwareBuffer`, and be verified on the GPU. The probe verified two images from the same window resource using one-off, fixed-size copies. [Window resource probe](build-ubuntu/window-probe.md)
 

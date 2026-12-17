@@ -46,6 +46,7 @@ typedef struct HardwareDisplay {
     uint32_t generation;
     uint32_t slot;
     AHardwareBuffer *buffers[UML_DISPLAY_BUFFER_COUNT];
+    bool flip_y;
     HardwareLayer *layer;
     SetBufferWithRelease set_buffer_with_release;
 } HardwareDisplay;
@@ -204,7 +205,7 @@ Java_dev_ubuntuvm_app_SharedFramebuffer_receiveHardware(JNIEnv *env, jclass type
     uint32_t slot = ntohl(frame[4]);
     uint32_t flags = ntohl(frame[5]);
     if (fence < 0 || generation == 0 || slot >= UML_DISPLAY_BUFFER_COUNT ||
-        flags > UML_DISPLAY_NEW_BUFFER || display->acquire_fence >= 0) {
+        (flags & ~(UML_DISPLAY_NEW_BUFFER | UML_DISPLAY_FLIP_Y)) || display->acquire_fence >= 0) {
         if (fence >= 0) close(fence);
         return 0;
     }
@@ -214,15 +215,13 @@ Java_dev_ubuntuvm_app_SharedFramebuffer_receiveHardware(JNIEnv *env, jclass type
     }
     display->acquire_fence = fence;
     display->slot = slot;
+    display->flip_y = flags & UML_DISPLAY_FLIP_Y;
     if (flags & UML_DISPLAY_NEW_BUFFER) {
         AHardwareBuffer *buffer = NULL;
         if (AHardwareBuffer_recvHandleFromUnixSocket(display->socket, &buffer) || !buffer) {
             return 2;
         }
-        if (display->buffers[slot]) {
-            AHardwareBuffer_release(buffer);
-            return 0;
-        }
+        if (display->buffers[slot]) AHardwareBuffer_release(display->buffers[slot]);
         display->buffers[slot] = buffer;
     }
     if (!display->buffers[slot]) return 0;
@@ -287,6 +286,11 @@ Java_dev_ubuntuvm_app_SharedFramebuffer_presentHardware(JNIEnv *env, jclass type
     ASurfaceTransaction_setBufferTransparency(transaction, layer->control,
                                              ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
     AHardwareBuffer *buffer = display->buffers[display->slot];
+    AHardwareBuffer_Desc desc;
+    AHardwareBuffer_describe(buffer, &desc);
+    ARect bounds = { 0, 0, (int32_t)desc.width, (int32_t)desc.height };
+    ASurfaceTransaction_setGeometry(transaction, layer->control, &bounds, &bounds,
+                                    display->flip_y ? ANATIVEWINDOW_TRANSFORM_MIRROR_VERTICAL : 0);
     if (display->set_buffer_with_release) {
         display->set_buffer_with_release(transaction, layer->control, buffer,
                                          display->acquire_fence, release, buffer_released);
