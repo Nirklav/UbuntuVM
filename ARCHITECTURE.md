@@ -37,9 +37,9 @@ flowchart TD
 
 For standard APK installations, keep UML and the current `VirGL → AHardwareBuffer → SurfaceFlinger` path. AVF with a custom kernel is worth investigating on a managed device with the required permissions. Consider removing `glBlitFramebuffer` if measurements show that this GPU copy contributes noticeably to frame latency. [AVF permissions in AOSP](https://android.googlesource.com/platform/packages/modules/Virtualization/+/refs/heads/main/android/android.system.virtualmachine.res/AndroidManifest.xml)
 
-### 1. Skip GPU Readback When No Desktop Client Is Connected
+### 1. Defer GPU Readback Until Desktop Frame Publication
 
-When the framebuffer connection closes, the backend resets hardware mode. The next `RESOURCE_FLUSH` can still trigger a synchronous `glReadPixels` call while frame publishing is disabled. This can happen when the desktop is minimized, including when only an individual Android window is in use. The backend can mark the contents as changed and prepare a full frame when the client reconnects. When the software display path is active, a separate test can check whether batching several `FLUSH` commands before readback allows shared memory to be updated once per published frame. [Client disconnect](build-uml/android-services/uml-framebuffer.inc.c#L94) · [`FLUSH` handling](build-uml/android-services/uml-virgl.inc.c#L434)
+While the desktop is disconnected, VirGL records whether the scanout has changed and skips desktop readback. Individual app windows continue to use their own hardware buffer pools. Reconnecting or switching to shared memory requests a full frame. For subsequent software frames, the backend combines the regions from `RESOURCE_FLUSH` commands into a bounding box and reads that area when the client is ready for a frame. Cursor-only updates skip readback. [Frame publication](build-uml/android-services/uml-framebuffer.inc.c#L129) · [`FLUSH` handling](build-uml/android-services/uml-virgl.inc.c#L462)
 
 ### 2. Reuse the AHardwareBuffer Display Path for Individual Windows
 

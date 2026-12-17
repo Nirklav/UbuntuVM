@@ -53,7 +53,7 @@ static void uml_virgl_drop_buffers(UmlFramebuffer *fb);
 static void uml_virgl_release_buffer(UmlFramebuffer *fb, uint32_t generation,
                                      uint32_t slot, int fence);
 static UmlBufferResult uml_virgl_send_buffer(UmlFramebuffer *fb, uint32_t frame[8]);
-static bool uml_virgl_refresh(VuGpu *gpu);
+static bool uml_virgl_refresh(UmlFramebuffer *fb);
 static void uml_fb_schedule(UmlFramebuffer *fb);
 static void uml_fb_disconnect(UmlFramebuffer *fb);
 
@@ -133,10 +133,11 @@ static gboolean uml_fb_publish(gpointer opaque)
         fb->publish = 0;
         return G_SOURCE_REMOVE;
     }
-    /* A successful refresh reports damage while this publish is active. */
-    bool ready = fb->hardware || !fb->readback_needed || uml_virgl_refresh(fb->gpu);
     fb->publish = 0;
-    if (!ready) {
+    pixman_box32_t box = fb->dirty;
+    int w = box.x2 - box.x1;
+    int h = box.y2 - box.y1;
+    if (w && !fb->hardware && fb->readback_needed && !uml_virgl_refresh(fb)) {
         if (++fb->readback_failures <= UML_FB_READBACK_RETRIES) {
             fb->publish = g_timeout_add(UML_FB_READBACK_RETRY_MS, uml_fb_publish, fb);
         } else {
@@ -147,9 +148,6 @@ static gboolean uml_fb_publish(gpointer opaque)
     }
     fb->readback_failures = 0;
 
-    pixman_box32_t box = fb->dirty;
-    int w = box.x2 - box.x1;
-    int h = box.y2 - box.y1;
     int hot_x = -2;
     int hot_y = 0;
 
@@ -225,7 +223,8 @@ static gboolean uml_fb_publish(gpointer opaque)
 
 static void uml_fb_schedule(UmlFramebuffer *fb)
 {
-    if (fb->client >= 0 && !fb->awaiting_ack && !fb->publish) {
+    if (fb->client >= 0 && fb->has_frame && !fb->awaiting_ack && !fb->publish &&
+        (fb->dirty.x1 != fb->dirty.x2 || fb->cursor_dirty)) {
         fb->publish = g_idle_add_full(G_PRIORITY_DEFAULT, uml_fb_publish, fb, NULL);
     }
 }

@@ -440,9 +440,9 @@ uint32_t uml_virgl_set_scanout(VuGpu *gpu, const struct virtio_gpu_set_scanout *
     UmlFramebuffer *fb = uml_gpu_framebuffer(gpu);
     const struct virtio_gpu_scanout *previous = &gpu->scanout[0];
     /* Wait for a flush before publishing a deferred frame from the new scanout. */
-    if ((fb->hardware || fb->client < 0 || fb->readback_needed) &&
-        (previous->resource_id != request->resource_id ||
-         previous->x != rect->x || previous->y != rect->y)) {
+    if (previous->resource_id != request->resource_id ||
+        previous->x != rect->x || previous->y != rect->y) {
+        /* Keep the readback retry budget across same-size page flips. */
         fb->has_frame = false;
         fb->readback_needed = false;
         fb->dirty = (pixman_box32_t) { 0 };
@@ -462,59 +462,66 @@ uint32_t uml_virgl_set_scanout(VuGpu *gpu, const struct virtio_gpu_set_scanout *
 uint32_t uml_virgl_flush(VuGpu *gpu, const struct virtio_gpu_resource_flush *request)
 {
     struct virtio_gpu_scanout *scanout = &gpu->scanout[0];
-    UmlVirgl *gl = gpu->uml_gl;
-    struct virgl_renderer_resource_info info;
     const struct virtio_gpu_rect *rect = &request->r;
 
     if (!scanout->resource_id || scanout->resource_id != request->resource_id) {
         return 0;
     }
-    pixman_image_t *surface = uml_gpu_surface(gpu);
-    if (!surface) return VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
-    if (virgl_renderer_resource_get_info(request->resource_id, &info) || !info.tex_id) {
-        return VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
-    }
+    UmlFramebuffer *fb = uml_gpu_framebuffer(gpu);
+    if (!fb->surface) return VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
+    if (fb->client < 0 && fb->readback_needed) return 0;
     uint32_t x = MAX(rect->x, scanout->x), y = MAX(rect->y, scanout->y);
     uint64_t right = MIN((uint64_t)rect->x + rect->width, scanout->x + scanout->width);
     uint64_t bottom = MIN((uint64_t)rect->y + rect->height, scanout->y + scanout->height);
     if (right <= x || bottom <= y) {
         return 0;
     }
-    uint32_t width = right - x, height = bottom - y;
-    UmlFramebuffer *fb = uml_gpu_framebuffer(gpu);
-    /* The texture remains available for the next connected client. */
-    if (fb->client < 0 || fb->hardware) {
-        fb->readback_needed = true;
-        uml_gpu_display_update(gpu, x - scanout->x, y - scanout->y, width, height);
-        return 0;
+    /* The CPU surface is stale until a software publish reads the texture.
+     * Reconnect and hardware fallback already request a full frame. */
+    fb->readback_needed = true;
+    if (fb->client < 0) {
+        fb->has_frame = true;
+    } else {
+        uml_fb_damage(fb, x - scanout->x, y - scanout->y, right - x, bottom - y);
     }
-    if (fb->readback_needed || !fb->has_frame) {
-        x = scanout->x;
-        y = scanout->y;
-        right = x + scanout->width;
-        bottom = y + scanout->height;
-        width = scanout->width;
-        height = scanout->height;
+    return 0;
+}
+
+static bool uml_virgl_refresh(UmlFramebuffer *fb)
+{
+    VuGpu *gpu = fb->gpu;
+    UmlVirgl *gl = gpu->uml_gl;
+    const struct virtio_gpu_scanout *scanout = &gpu->scanout[0];
+    struct virgl_renderer_resource_info info;
+    pixman_image_t *surface = fb->surface;
+    pixman_box32_t box = fb->dirty;
+    uint32_t x = scanout->x + box.x1, y = scanout->y + box.y1;
+    uint32_t width = box.x2 - box.x1, height = box.y2 - box.y1;
+    if (!scanout->resource_id || !surface ||
+        virgl_renderer_resource_get_info(scanout->resource_id, &info) || !info.tex_id) {
+        return false;
     }
     size_t count = (size_t)width * height;
     if (count > gl->pixel_count) {
         uint32_t *pixels = g_try_renew(uint32_t, gl->pixels, count);
         if (!pixels) {
-            return VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
+            return false;
         }
         gl->pixels = pixels;
         gl->pixel_count = count;
     }
     /* Match the framebuffer blit in QEMU's egl-headless display. */
     bool flip = info.flags & VIRTIO_GPU_RESOURCE_FLAG_Y_0_TOP;
-    GLint fbo, pack_buffer, row_length, skip_rows, skip_pixels;
+    GLint fbo, pack_buffer, alignment, row_length, skip_rows, skip_pixels;
     GLenum error = GL_NO_ERROR;
     bool bgra = false;
 
     /* Discard errors from earlier renderer commands before validating readback. */
+    virgl_renderer_force_ctx_0();
     glGetError();
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &fbo);
     glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack_buffer);
+    glGetIntegerv(GL_PACK_ALIGNMENT, &alignment);
     glGetIntegerv(GL_PACK_ROW_LENGTH, &row_length);
     glGetIntegerv(GL_PACK_SKIP_ROWS, &skip_rows);
     glGetIntegerv(GL_PACK_SKIP_PIXELS, &skip_pixels);
@@ -529,10 +536,12 @@ uint32_t uml_virgl_flush(VuGpu *gpu, const struct virtio_gpu_resource_flush *req
     if (complete) {
         glReadBuffer(GL_COLOR_ATTACHMENT0);
         glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        /* Merged damage can have an odd width. Keep rows tightly packed. */
+        glPixelStorei(GL_PACK_ALIGNMENT, 4);
         glPixelStorei(GL_PACK_ROW_LENGTH, 0);
         glPixelStorei(GL_PACK_SKIP_ROWS, 0);
         glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
-        GLint read_y = flip ? info.height - bottom : y;
+        GLint read_y = flip ? info.height - y - height : y;
         glReadPixels(x, read_y, width, height, GL_RGBA, GL_UNSIGNED_BYTE, gl->pixels);
         error = glGetError();
         if (error == GL_INVALID_OPERATION) {
@@ -548,6 +557,7 @@ uint32_t uml_virgl_flush(VuGpu *gpu, const struct virtio_gpu_resource_flush *req
         glPixelStorei(GL_PACK_SKIP_PIXELS, skip_pixels);
         glPixelStorei(GL_PACK_SKIP_ROWS, skip_rows);
         glPixelStorei(GL_PACK_ROW_LENGTH, row_length);
+        glPixelStorei(GL_PACK_ALIGNMENT, alignment);
         glBindBuffer(GL_PIXEL_PACK_BUFFER, pack_buffer);
     }
     glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
@@ -556,19 +566,17 @@ uint32_t uml_virgl_flush(VuGpu *gpu, const struct virtio_gpu_resource_flush *req
     if (!complete || error != GL_NO_ERROR) {
         if (!gl->logged_read_error) {
             warn_report("UML VirGL scanout read failed for resource %u (format %u, FBO 0x%x, GL 0x%x)",
-                        request->resource_id, info.virgl_format, status, error);
+                        scanout->resource_id, info.virgl_format, status, error);
             gl->logged_read_error = true;
         }
-        return VIRTIO_GPU_RESP_ERR_UNSPEC;
+        return false;
     }
 
-    x -= scanout->x;
-    y -= scanout->y;
     uint8_t *data = (uint8_t *)pixman_image_get_data(surface);
     int stride = pixman_image_get_stride(surface);
     for (uint32_t row = 0; row < height; row++) {
         const uint32_t *source = gl->pixels + (flip ? height - row - 1 : row) * width;
-        uint32_t *destination = (uint32_t *)(data + (y + row) * stride) + x;
+        uint32_t *destination = (uint32_t *)(data + (box.y1 + row) * stride) + box.x1;
 
         if (bgra) {
             memcpy(destination, source, width * sizeof(*destination));
@@ -581,17 +589,5 @@ uint32_t uml_virgl_flush(VuGpu *gpu, const struct virtio_gpu_resource_flush *req
         }
     }
     fb->readback_needed = false;
-    uml_gpu_display_update(gpu, x, y, width, height);
-    return 0;
-}
-
-static bool uml_virgl_refresh(VuGpu *gpu)
-{
-    const struct virtio_gpu_scanout *scanout = &gpu->scanout[0];
-    const struct virtio_gpu_resource_flush request = {
-        .r = { scanout->x, scanout->y, scanout->width, scanout->height },
-        .resource_id = scanout->resource_id,
-    };
-    virgl_renderer_force_ctx_0();
-    return uml_virgl_flush(gpu, &request) == 0;
+    return true;
 }
