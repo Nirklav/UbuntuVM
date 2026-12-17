@@ -26,6 +26,7 @@ typedef struct UmlHardwareSlot {
     int release_fd;
     bool sent_handle;
     bool busy;
+    bool recyclable;
 } UmlHardwareSlot;
 
 typedef struct UmlHardwarePool {
@@ -49,8 +50,11 @@ typedef struct UmlVirgl {
 #ifdef __ANDROID__
     EGLClientBuffer (*get_native_client_buffer)(const AHardwareBuffer *);
     UmlHardwarePool desktop;
-    UmlScanoutImage *images[UML_DISPLAY_BUFFER_COUNT];
+    /* Xorg creates the next mode's swapchain before releasing the old one.
+     * The display protocol still limits outstanding frames to one swapchain. */
+    UmlScanoutImage *images[2 * UML_DISPLAY_BUFFER_COUNT];
     unsigned detached;
+    bool storage_changed;
     bool logged_direct;
     UmlHardwarePool windows[UML_DISPLAY_WINDOW_COUNT];
 #endif
@@ -86,10 +90,62 @@ static void uml_virgl_destroy_image(void *opaque)
     g_free(image);
 }
 
-/* SurfaceFlinger can retain the front buffer until its replacement arrives.
- * Never wait for it here. Orphan the mutable texture, preserving undamaged
- * pixels via a second read-only texture referencing the original EGLImage.
- * Keep the original texture name for VirGL's existing surfaces and samplers. */
+static EGLImageKHR uml_virgl_allocate_image(UmlVirgl *gl, AHardwareBuffer **buffer,
+                                             uint32_t width, uint32_t height);
+
+/* SurfaceFlinger may hold the front buffer until we submit its replacement.
+ * Keep the VirGL texture name and copy undamaged pixels from the old sibling.
+ * Only reuse orphaned desktop buffers after their release fence signalled. */
+static bool uml_virgl_rotate_image(UmlScanoutImage *image)
+{
+    UmlVirgl *gl = image->gl;
+    AHardwareBuffer *buffer = NULL;
+    EGLImageKHR native = EGL_NO_IMAGE_KHR;
+    for (unsigned i = 0; i < ARRAY_SIZE(gl->desktop.slots); i++) {
+        UmlHardwareSlot *slot = &gl->desktop.slots[i];
+        if (!slot->recyclable || slot->fb->width != image->width ||
+            slot->fb->height != image->height) continue;
+        EGLClientBuffer client = gl->get_native_client_buffer(slot->buffer);
+        if (!client) continue;
+        native = eglCreateImageKHR(gl->display, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID,
+                                   client, NULL);
+        if (native == EGL_NO_IMAGE_KHR) continue;
+        buffer = slot->buffer;
+        AHardwareBuffer_acquire(buffer);
+        slot->recyclable = false;
+        break;
+    }
+    if (!buffer) native = uml_virgl_allocate_image(gl, &buffer, image->width, image->height);
+    GLuint sibling = 0;
+    if (native == EGL_NO_IMAGE_KHR) goto fail;
+    glGenTextures(1, &sibling);
+    if (!sibling || glGetError() != GL_NO_ERROR) goto fail;
+    glBindTexture(GL_TEXTURE_2D, sibling);
+    glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, native);
+    if (glGetError() != GL_NO_ERROR) goto fail;
+    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, image->width, image->height);
+    if (glGetError() != GL_NO_ERROR) goto fail;
+
+    /* Only replace the original storage once the complete copy is ready. */
+    glBindTexture(GL_TEXTURE_2D, image->texture);
+    glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, native);
+    if (glGetError() != GL_NO_ERROR) goto fail;
+    eglDestroyImageKHR(gl->display, native);
+    glDeleteTextures(1, &image->sibling);
+    AHardwareBuffer_release(image->buffer);
+    image->buffer = buffer;
+    image->sibling = sibling;
+    image->published = false;
+    gl->storage_changed = true;
+    return true;
+
+fail:
+    if (native != EGL_NO_IMAGE_KHR) eglDestroyImageKHR(gl->display, native);
+    glDeleteTextures(1, &sibling);
+    if (buffer) AHardwareBuffer_release(buffer);
+    return false;
+}
+
 static bool uml_virgl_before_write(void *opaque, bool retire)
 {
     UmlScanoutImage *image = opaque;
@@ -108,7 +164,14 @@ static bool uml_virgl_before_write(void *opaque, bool retire)
     glBindTexture(GL_TEXTURE_2D, image->texture);
     bool ok = glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE &&
               glGetError() == GL_NO_ERROR;
+    if (ok && !retire && uml_virgl_rotate_image(image)) {
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, read);
+        glDeleteFramebuffers(1, &fbo);
+        return true;
+    }
     if (ok) {
+        glBindTexture(GL_TEXTURE_2D, image->texture);
         glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, 0, 0, image->width, image->height, 0);
         ok = glGetError() == GL_NO_ERROR;
     }
@@ -156,6 +219,7 @@ static void uml_virgl_slot_available(UmlHardwareSlot *slot, bool released)
     if (slot->direct && released) {
         UmlScanoutImage *image = uml_virgl_image(slot->fb->gpu->uml_gl, 0, slot->buffer);
         if (image) image->published = false;
+        else slot->recyclable = true;
     }
     slot->busy = false;
     uml_fb_schedule(slot->fb);
@@ -521,7 +585,7 @@ static int uml_virgl_make_current(void *opaque, int scanout,
         if (current) glWaitSync(producer, 0, GL_TIMEOUT_IGNORED);
         glDeleteSync(producer);
     }
-    if (current && context != EGL_NO_CONTEXT && gl->detached) {
+    if (current && context != EGL_NO_CONTEXT && (gl->detached || gl->storage_changed)) {
         /* Rebind cached attachments after a storage change in another context. */
         GLint draw;
         glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
