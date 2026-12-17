@@ -198,13 +198,14 @@ int main(int argc, char **argv)
     }
 
     int status = 0, backend_status = 0, poweroff_sent = 0;
+    int graphics_failed = 0;
     int64_t deadline = 0;
     struct pollfd input = { .fd = STDIN_FILENO, .events = POLLIN };
     for (;;) {
         if (collect(guest, &status)) {
             terminate(router);
             terminate(graphics);
-            if (WIFEXITED(status) && router > 0 && graphics > 0) {
+            if (WIFEXITED(status) && router > 0 && !graphics_failed) {
                 int exit_code = WEXITSTATUS(status);
                 if (exit_code != EXIT_SHUTDOWN_TIMEOUT) return exit_code;
             }
@@ -217,7 +218,16 @@ int main(int argc, char **argv)
                 deadline = milliseconds() + MCONSOLE_WAIT_MS;
         }
         if (graphics > 0 && collect(graphics, &backend_status)) {
-            fputs("UML graphics backend exited.\n", stderr);
+            /* During poweroff UML closes the vhost socket before the kernel
+             * process exits. libvhost-user can finish successfully first. */
+            graphics_failed = !poweroff_sent || !WIFEXITED(backend_status) ||
+                              WEXITSTATUS(backend_status) != EXIT_SUCCESS;
+            if (graphics_failed) {
+                if (WIFSIGNALED(backend_status))
+                    fprintf(stderr, "UML graphics backend killed by signal %d.\n", WTERMSIG(backend_status));
+                else
+                    fprintf(stderr, "UML graphics backend exited with code %d.\n", WEXITSTATUS(backend_status));
+            }
             graphics = -1;
             if (!deadline)
                 deadline = milliseconds() + MCONSOLE_WAIT_MS;
