@@ -47,7 +47,7 @@ final class UmlEngine implements AutoCloseable {
         stageIntegration(startup);
         startup.throwIfCancelled();
         for (String path : List.of("desktop.sock", "apps.sock", "framebuffer.sock", "window.sock",
-                "virtio-gpu.sock",
+                "virtio-gpu.sock", "vsync.shm",
                 "guest/mconsole", "guest/pid")) {
             Files.deleteIfExists(directory.toPath().resolve(path));
         }
@@ -67,6 +67,12 @@ final class UmlEngine implements AutoCloseable {
             arguments.add("uml_codec_socket=" + mediaCodec.socketName());
         } catch (IOException error) {
             Log.w("UbuntuVM", "Cannot start the UML MediaCodec bridge", error);
+        }
+        try {
+            File vsyncShm = VsyncClock.prepare(directory);
+            arguments.add("uml_vsync_shm=" + vsyncShm.getAbsolutePath());
+        } catch (IOException | LinkageError error) {
+            Log.w("UbuntuVM", "Cannot initialize UML VSYNC sync", error);
         }
         ProcessBuilder builder = new ProcessBuilder(arguments);
         builder.directory(directory);
@@ -110,6 +116,7 @@ final class UmlEngine implements AutoCloseable {
 
     @Override
     public void close() {
+        VsyncClock.close();
         if (mediaCodec != null) {
             mediaCodec.close();
             mediaCodec = null;

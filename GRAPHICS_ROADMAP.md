@@ -11,23 +11,28 @@ Baseline after guest integration 7 (`dri3-ring.so`, `A -> B -> C -> A` three-buf
 
 ---
 
-## 1. Mutter Wake-Up Phase & Virtual Vblank Synchronization (In Progress)
+## 1. Mutter Wake-Up Phase & Virtual Vblank Synchronization (Implemented — Phase 1)
 
 **Problem:**
 In 99% of two-period frames (16.67 ms instead of 8.33 ms at 120 Hz), Mutter starts painting *after* the previous `Present UST` (`+3.74 ms`), leaving only ~4.1 ms before the next 8.33 ms vblank tick. Because the draw-to-callback pipeline takes ~4.95 ms (median), the frame misses the tick by ~1 ms and waits an extra 8.33 ms. When Mutter starts slightly earlier relative to vblank, single-period 120 Hz cadence holds (peak 106.5 FPS).
 
-**Findings so far (18 Dec 2026, SM-F971B 1920 × 1200 @ 120 Hz):**
-- `MUTTER_DEBUG_TRIPLE_BUFFERING=always` was tested and **rejected**: forcing two in-flight frames in Mutter alongside one buffer on SurfaceFlinger saturated the 3-buffer ring, dropping mean FPS from **76.7 → 57.8 FPS** and increasing p95 frame interval from **16.67 → 33.33 ms** (with 91.67 ms gaps).
-- Perfetto trace analysis (`setBuffer` vs `deliverInputEvent`) confirmed **phase beating** between the independent guest `virtio-gpu` 120 Hz vblank timer and Android's 120 Hz input/VSYNC clock:
-  - Android `deliverInputEvent` arrives steadily every 8.33 ms with zero drops, yet `setBuffer` alternates between bursts of 6+ consecutive 8.33 ms frames (120 FPS) and bursts of 4–5 consecutive 16.67 ms frames (60 FPS).
-  - Roughly **10% of submitted frames (99–107 per ~950–1,018 `setBuffer` calls)** arrive in pairs 0.02–0.03 ms apart inside the same Android VSYNC and are overwritten/dropped by SurfaceFlinger.
+**Implemented (18 Dec 2026):**
+- **Android desktop layer frame rate (`build-uml/framebuffer.c`, `SharedFramebufferView.java`, `SharedFramebuffer.java`, `RfbSession.java`):**
+  - Calls `ASurfaceTransaction_setFrameRateWithChangeStrategy` (API 31+, fallback `ASurfaceTransaction_setFrameRate` on API 30) on `UbuntuVM desktop` matching the active Android display refresh rate (`ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT`, `ONLY_IF_SEAMLESS`).
+  - Verified in `dumpsys SurfaceFlinger`: `UbuntuVM desktop` now reports `frameRate: 120.00 Hz` instead of `0.00 Hz`.
+- **Virtual vblank ↔ Android `Choreographer` VSYNC phase sync (`build-uml/vsync-shm.h`, `vsync-user.c`, `vsync-kern.c`, `vblank-sync.patch`, `VsyncClock.java`, `UmlEngine.java`):**
+  - Android publishes `Choreographer` `frameTimeNanos` (`CLOCK_MONOTONIC`) and display period every 500 ms (plus on display/surface changes) into a lock-free seqlock shared memory page (`vsync.shm`, passed via `uml_vsync_shm=`).
+  - The UML kernel maps `vsync.shm` read-only and smoothly PLL-aligns `drm_vblank_timer_function` / `drm_crtc_vblank_start_timer` (`±interval/8` max step per tick, automatic fallback if stale > 10 s) with a `+4.0 ms` phase offset.
 
-**Next steps:**
-- Inspect `virtgpu_display.c` in the UML kernel tree (`/tmp/ubuntuvm-uml-work`) to see how the virtual vblank timer is driven.
-- Align the guest `virtio-gpu` virtual vblank phase to Android's VSYNC (`Choreographer` → `uml-graphics` / UML kernel), and test `ASurfaceTransaction_setFrameRate` on the desktop layer (currently `0.00 Hz / Default`).
+**Measurements (18 Dec 2026, SM-F971B 1920 × 1200 @ 120 Hz, `Files` window drag):**
+- `MUTTER_DEBUG_TRIPLE_BUFFERING=always` was tested earlier and **rejected**: forcing two in-flight frames in Mutter alongside one buffer on SurfaceFlinger saturated the 3-buffer ring, dropping mean FPS from **76.7 → 57.8 FPS** and increasing p95 frame interval from **16.67 → 33.33 ms** (with 91.67 ms gaps).
+- Phase-offset sweep (`-2.0`, `0.0`, `+1.0`, `+2.5`, `+4.0`, `+6.0 ms`) confirmed that the UML vblank timer tracks Android VSYNC tightly:
+  - At `-2.0 ms` and `+1.0 ms`, `setBuffer` crosses the SurfaceFlinger VSYNC boundary (`p50_sf = 12.03 ms` / `p95_sf = 12.07 ms`).
+  - At `+4.0 ms` and `+6.0 ms`, `setBuffer` stays cleanly inside the VSYNC window (`p50_sf = 7.69 ms`, `p95_sf = 7.92 ms`, **0** `double_in_same_vsync` overwrites vs up to ~10% previously).
+- Direct hot A/B (`ON` vs `OFF` on the same session, `Files` window drag at `1920x1200@120`): both settled at **60.3 FPS** (`p50_dt = 16.67 ms`, `p95_dt = 25.00 ms`, `0` double-in-vsync) because under X11/GLX Mutter's `SYNC_DELAY_FALLBACK_FRACTION = 0.875` still leaves only ~7.29 ms before the next vblank, so any frame taking > 7.29 ms falls onto every second vblank regardless of VSYNC phase.
 
-**Success criteria:**
-- Higher share of single-period (8.33 ms) frames at 120 Hz, elimination of double-in-same-VSYNC overwrites, and higher mean displayed FPS on the SM-F971B 12-gesture A/B drag benchmark without increasing input latency or tearing.
+**Remaining opportunity in Item 1 / next priority:**
+- Pushing sustained 120 Hz drag FPS from 60–84 FPS toward 100–120 FPS requires shortening the guest-to-scanout draw/submit path (Item 2: `VirGL submit` p95 tail & 4-buffer ring) or removing Mutter's X11 fallback sync delay (Item 5: Wayland / direct KMS).
 
 ---
 

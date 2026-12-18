@@ -1,0 +1,66 @@
+diff --git a/arch/um/drivers/Makefile b/arch/um/drivers/Makefile
+--- a/arch/um/drivers/Makefile
++++ b/arch/um/drivers/Makefile
+@@ -42,11 +42,11 @@ obj-$(CONFIG_BLK_DEV_COW_COMMON) += cow_user.o
+ obj-$(CONFIG_UML_RANDOM) += random.o
+ obj-$(CONFIG_VIRTIO_UML) += virtio_uml.o
+-obj-$(CONFIG_DRM_VIRTIO_GPU) += ubuntuvm_codec_kern.o ubuntuvm_codec_user.o
++obj-$(CONFIG_DRM_VIRTIO_GPU) += ubuntuvm_codec_kern.o ubuntuvm_codec_user.o ubuntuvm_vsync_kern.o ubuntuvm_vsync_user.o
+ obj-$(CONFIG_UML_RTC) += rtc.o
+ obj-$(CONFIG_UML_PCI) += virt-pci.o
+ obj-$(CONFIG_UML_PCI_OVER_VIRTIO) += virtio_pcidev.o
+ obj-$(CONFIG_UML_PCI_OVER_VFIO) += vfio_uml.o
+ 
+ # pcap_user.o must be added explicitly.
+-USER_OBJS := fd.o null.o pty.o tty.o xterm.o vector_user.o ubuntuvm_codec_user.o
++USER_OBJS := fd.o null.o pty.o tty.o xterm.o vector_user.o ubuntuvm_codec_user.o ubuntuvm_vsync_user.o
+ CFLAGS_null.o = -DDEV_NULL=$(DEV_NULL_PATH)
+diff --git a/drivers/gpu/drm/drm_vblank.c b/drivers/gpu/drm/drm_vblank.c
+--- a/drivers/gpu/drm/drm_vblank.c
++++ b/drivers/gpu/drm/drm_vblank.c
+@@ -2172,6 +2172,11 @@
+  * VBLANK timer
+  */
+ 
++#if defined(CONFIG_UML) && defined(CONFIG_DRM_VIRTIO_GPU)
++extern s64 ubuntuvm_vsync_adjust_ns(ktime_t now_ktime, ktime_t next_ktime,
++				    s64 interval_ns, bool initial);
++#endif
++
+ static enum hrtimer_restart drm_vblank_timer_function(struct hrtimer *timer)
+ {
+ 	struct drm_vblank_crtc_timer *vtimer =
+@@ -2195,6 +2200,16 @@ static enum hrtimer_restart drm_vblank_timer_function(struct hrtimer *timer)
+ 	if (ret_overrun != 1)
+ 		drm_dbg_vbl(dev, "vblank timer overrun\n");
+ 
++#if defined(CONFIG_UML) && defined(CONFIG_DRM_VIRTIO_GPU)
++	{
++		ktime_t now_k = ktime_get();
++		ktime_t exp_k = hrtimer_get_expires(&vtimer->timer);
++		s64 adj = ubuntuvm_vsync_adjust_ns(now_k, exp_k, ktime_to_ns(interval), false);
++		if (adj)
++			hrtimer_set_expires(&vtimer->timer, ktime_add_ns(exp_k, adj));
++	}
++#endif
++
+ 	if (crtc_funcs->handle_vblank_timeout)
+ 		succ = crtc_funcs->handle_vblank_timeout(crtc);
+ 	else
+@@ -2245,7 +2260,16 @@ int drm_crtc_vblank_start_timer(struct drm_crtc *crtc)
+ 	vtimer->interval = ns_to_ktime(vblank->framedur_ns);
+ 	spin_unlock_irqrestore(&vtimer->interval_lock, flags);
+ 
++#if defined(CONFIG_UML) && defined(CONFIG_DRM_VIRTIO_GPU)
++	{
++		ktime_t now_k = ktime_get();
++		ktime_t exp_k = ktime_add(now_k, vtimer->interval);
++		s64 adj = ubuntuvm_vsync_adjust_ns(now_k, exp_k, ktime_to_ns(vtimer->interval), true);
++		hrtimer_start(&vtimer->timer, ktime_add_ns(exp_k, adj), HRTIMER_MODE_ABS);
++	}
++#else
+ 	hrtimer_start(&vtimer->timer, vtimer->interval, HRTIMER_MODE_REL);
++#endif
+ 
+ 	return 0;
+ }

@@ -1,4 +1,5 @@
 #include "android-services/uml-display-protocol.h"
+#include "vsync-shm.h"
 
 #include <android/hardware_buffer.h>
 #include <android/native_window_jni.h>
@@ -29,6 +30,7 @@ typedef struct HardwareLayer {
     atomic_uint refs;
     uint32_t generation;
     uint32_t slot;
+    float applied_frame_rate;
 } HardwareLayer;
 
 typedef struct ReleasedBuffer {
@@ -39,6 +41,8 @@ typedef struct ReleasedBuffer {
 
 typedef void (*SetBufferWithRelease)(ASurfaceTransaction *, ASurfaceControl *,
                                      AHardwareBuffer *, int, void *, void (*)(void *, int));
+typedef void (*SetFrameRateWithChangeStrategy)(ASurfaceTransaction *, ASurfaceControl *,
+                                               float, int8_t, int8_t);
 
 typedef struct HardwareDisplay {
     int socket;
@@ -49,6 +53,7 @@ typedef struct HardwareDisplay {
     bool flip_y;
     HardwareLayer *layer;
     SetBufferWithRelease set_buffer_with_release;
+    SetFrameRateWithChangeStrategy set_frame_rate_with_strategy;
 } HardwareDisplay;
 
 static void release_layer(HardwareLayer *layer)
@@ -178,6 +183,8 @@ Java_dev_ubuntuvm_app_SharedFramebuffer_openHardware(JNIEnv *env, jclass type, j
     display->acquire_fence = -1;
     display->set_buffer_with_release = (SetBufferWithRelease)
         dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setBufferWithRelease");
+    display->set_frame_rate_with_strategy = (SetFrameRateWithChangeStrategy)
+        dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setFrameRateWithChangeStrategy");
     return (jlong)(uintptr_t)display;
 }
 
@@ -264,7 +271,7 @@ Java_dev_ubuntuvm_app_SharedFramebuffer_discardHardware(JNIEnv *env, jclass type
 
 JNIEXPORT jboolean JNICALL
 Java_dev_ubuntuvm_app_SharedFramebuffer_presentHardware(JNIEnv *env, jclass type, jlong address,
-                                                       jobject surface)
+                                                       jobject surface, jfloat frameRate)
 {
     (void)type;
     HardwareDisplay *display = (void *)(uintptr_t)address;
@@ -285,6 +292,17 @@ Java_dev_ubuntuvm_app_SharedFramebuffer_presentHardware(JNIEnv *env, jclass type
     ASurfaceTransaction *transaction = ASurfaceTransaction_create();
     ASurfaceTransaction_setBufferTransparency(transaction, layer->control,
                                              ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
+    if (frameRate > 0.0f && layer->applied_frame_rate != frameRate) {
+        if (display->set_frame_rate_with_strategy) {
+            display->set_frame_rate_with_strategy(transaction, layer->control, frameRate,
+                                                  ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT,
+                                                  0 /* ONLY_IF_SEAMLESS */);
+        } else {
+            ASurfaceTransaction_setFrameRate(transaction, layer->control, frameRate,
+                                             ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT);
+        }
+        layer->applied_frame_rate = frameRate;
+    }
     AHardwareBuffer *buffer = display->buffers[display->slot];
     AHardwareBuffer_Desc desc;
     AHardwareBuffer_describe(buffer, &desc);
@@ -398,4 +416,55 @@ Java_dev_ubuntuvm_app_SharedFramebuffer_present(JNIEnv *env, jclass type, jobjec
     int status = ANativeWindow_unlockAndPost(window);
     ANativeWindow_release(window);
     return valid && status == 0;
+}
+
+JNIEXPORT jlong JNICALL
+Java_dev_ubuntuvm_app_SharedFramebuffer_openVsyncShm(JNIEnv *env, jclass type, jstring pathString)
+{
+    (void)type;
+    if (!pathString) return 0;
+    const char *path = (*env)->GetStringUTFChars(env, pathString, NULL);
+    if (!path) return 0;
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    (*env)->ReleaseStringUTFChars(env, pathString, path);
+    if (fd < 0) return 0;
+    if (ftruncate(fd, UBUNTUVM_VSYNC_SHM_SIZE) < 0) {
+        close(fd);
+        return 0;
+    }
+    void *mapped = mmap(NULL, UBUNTUVM_VSYNC_SHM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (mapped == MAP_FAILED) return 0;
+    struct ubuntuvm_vsync_shm *shm = mapped;
+    memset(shm, 0, sizeof(*shm));
+    shm->magic = UBUNTUVM_VSYNC_SHM_MAGIC;
+    shm->version = UBUNTUVM_VSYNC_SHM_VERSION;
+    atomic_thread_fence(memory_order_release);
+    return (jlong)(uintptr_t)shm;
+}
+
+JNIEXPORT void JNICALL
+Java_dev_ubuntuvm_app_SharedFramebuffer_updateVsyncShm(JNIEnv *env, jclass type, jlong address,
+                                                       jlong vsyncNs, jlong periodNs,
+                                                       jlong phaseOffsetNs)
+{
+    (void)env;
+    (void)type;
+    if (!address) return;
+    struct ubuntuvm_vsync_shm *shm = (void *)(uintptr_t)address;
+    uint32_t seq = __atomic_load_n(&shm->seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&shm->seq, seq + 1U, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    shm->vsync_ns = vsyncNs;
+    shm->period_ns = periodNs;
+    shm->phase_offset_ns = phaseOffsetNs;
+    __atomic_store_n(&shm->seq, seq + 2U, __ATOMIC_RELEASE);
+}
+
+JNIEXPORT void JNICALL
+Java_dev_ubuntuvm_app_SharedFramebuffer_closeVsyncShm(JNIEnv *env, jclass type, jlong address)
+{
+    (void)env;
+    (void)type;
+    if (address) munmap((void *)(uintptr_t)address, UBUNTUVM_VSYNC_SHM_SIZE);
 }

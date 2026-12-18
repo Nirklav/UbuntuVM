@@ -214,7 +214,7 @@ final class RfbSession implements AutoCloseable {
                     if (surface == null) {
                         if (!presented) throw new IOException("Android window surface unavailable.");
                         framebuffer.discardWindowFrame();
-                    } else if (!framebuffer.present(surface, frame)) {
+                    } else if (!framebuffer.present(surface, frame, view.refreshRate())) {
                         if (!presented || surface.isValid()) {
                             throw new IOException("Cannot present the VirGL window buffer.");
                         }
@@ -301,7 +301,7 @@ final class RfbSession implements AutoCloseable {
                         if (view == null) throw new IOException("Android display surface detached.");
                         Surface surface = view.awaitSurface(mode);
                         if (closed) return;
-                        fallback = !framebuffer.present(surface, frame);
+                        fallback = !framebuffer.present(surface, frame, view.refreshRate());
                     } catch (IOException error) {
                         if (!frame.hardware()) throw error;
                         if (closed) return;

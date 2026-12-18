@@ -6,7 +6,10 @@ import android.content.Context;
 import android.graphics.Matrix;
 import android.graphics.RectF;
 import android.graphics.SurfaceTexture;
+import android.hardware.display.DisplayManager;
 import android.os.SystemClock;
+import android.view.Choreographer;
+import android.view.Display;
 import android.view.Gravity;
 import android.view.Surface;
 import android.view.SurfaceHolder;
@@ -19,9 +22,11 @@ import java.io.IOException;
 final class SharedFramebufferView extends FrameLayout implements TextureView.SurfaceTextureListener {
     record Mode(boolean hardware, int width, int height) {}
 
+    private static final long VSYNC_SAMPLE_INTERVAL_MS = 500;
     private final Object surfaceLock = new Object();
     private final Matrix transform = new Matrix();
     private final RectF bounds = new RectF();
+    private final DisplayManager displayManager;
     private final TextureView softwareView;
     private final SurfaceView hardwareView;
     private Surface softwareSurface;
@@ -29,9 +34,42 @@ final class SharedFramebufferView extends FrameLayout implements TextureView.Sur
     private int hardwareWidth, hardwareHeight;
     private Mode mode;
     private Runnable hardwareReady;
+    private volatile float displayRefreshRate;
+    private boolean vsyncScheduled;
+    private final Choreographer.FrameCallback vsyncCallback = new Choreographer.FrameCallback() {
+        @Override
+        public void doFrame(long frameTimeNanos) {
+            vsyncScheduled = false;
+            if (!isAttachedToWindow() || getWindowVisibility() != VISIBLE) return;
+            updateDisplayRefreshRate();
+            float hz = displayRefreshRate;
+            if (hz > 0f) {
+                VsyncClock.publish(frameTimeNanos, Math.round(1_000_000_000.0 / hz));
+            }
+            postDelayed(scheduleVsyncSample, VSYNC_SAMPLE_INTERVAL_MS);
+        }
+    };
+    private final Runnable scheduleVsyncSample = this::requestVsyncSample;
+    private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
+        @Override
+        public void onDisplayAdded(int displayId) {}
+
+        @Override
+        public void onDisplayRemoved(int displayId) {}
+
+        @Override
+        public void onDisplayChanged(int displayId) {
+            Display display = getDisplay();
+            if (display != null && display.getDisplayId() == displayId) {
+                updateDisplayRefreshRate();
+                requestVsyncSample();
+            }
+        }
+    };
 
     SharedFramebufferView(Context context) {
         super(context);
+        displayManager = context.getSystemService(DisplayManager.class);
         softwareView = new TextureView(context);
         softwareView.setOpaque(false);
         softwareView.setVisibility(INVISIBLE);
@@ -51,6 +89,8 @@ final class SharedFramebufferView extends FrameLayout implements TextureView.Sur
                     hardwareHeight = height;
                     surfaceLock.notifyAll();
                 }
+                updateDisplayRefreshRate();
+                requestVsyncSample();
                 if (hardwareReady != null) hardwareReady.run();
             }
 
@@ -133,6 +173,59 @@ final class SharedFramebufferView extends FrameLayout implements TextureView.Sur
 
     void onHardwareReady(Runnable listener) {
         hardwareReady = listener;
+    }
+
+    float refreshRate() {
+        return displayRefreshRate;
+    }
+
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        updateDisplayRefreshRate();
+        if (displayManager != null) displayManager.registerDisplayListener(displayListener, null);
+        if (getWindowVisibility() == VISIBLE) requestVsyncSample();
+    }
+
+    @Override
+    protected void onWindowVisibilityChanged(int visibility) {
+        super.onWindowVisibilityChanged(visibility);
+        if (visibility == VISIBLE && isAttachedToWindow()) {
+            updateDisplayRefreshRate();
+            requestVsyncSample();
+        } else {
+            cancelVsyncSample();
+        }
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        cancelVsyncSample();
+        if (displayManager != null) displayManager.unregisterDisplayListener(displayListener);
+        super.onDetachedFromWindow();
+    }
+
+    private void updateDisplayRefreshRate() {
+        Display display = getDisplay();
+        if (display == null) return;
+        float hz = display.getMode().getRefreshRate();
+        if (hz <= 0f) hz = display.getRefreshRate();
+        if (hz > 0f) displayRefreshRate = hz;
+    }
+
+    private void requestVsyncSample() {
+        removeCallbacks(scheduleVsyncSample);
+        if (vsyncScheduled || !isAttachedToWindow() || getWindowVisibility() != VISIBLE) return;
+        vsyncScheduled = true;
+        Choreographer.getInstance().postFrameCallback(vsyncCallback);
+    }
+
+    private void cancelVsyncSample() {
+        removeCallbacks(scheduleVsyncSample);
+        if (vsyncScheduled) {
+            Choreographer.getInstance().removeFrameCallback(vsyncCallback);
+            vsyncScheduled = false;
+        }
     }
 
     @Override

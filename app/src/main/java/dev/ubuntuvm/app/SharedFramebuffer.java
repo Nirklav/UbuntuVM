@@ -132,8 +132,8 @@ final class SharedFramebuffer implements AutoCloseable {
         return frame;
     }
 
-    boolean present(Surface surface, Frame frame) throws IOException {
-        if (frame.hardware()) return presentHardware(hardware, surface);
+    boolean present(Surface surface, Frame frame, float refreshRate) throws IOException {
+        if (frame.hardware()) return presentHardware(hardware, surface, refreshRate);
         if (!present(surface, memory, frame.width(), frame.height(), frame.x(), frame.y(), frame.w(), frame.h())) {
             throw new IOException("Cannot present the shared framebuffer to Android.");
         }
@@ -179,7 +179,10 @@ final class SharedFramebuffer implements AutoCloseable {
     private static native int receiveHardware(long address, byte[] header);
     private static native boolean waitForCopy(long address);
     private static native boolean discardHardware(long address);
-    private static native boolean presentHardware(long address, Surface surface);
+    private static native boolean presentHardware(long address, Surface surface, float frameRate);
     private static native void disableHardware(long address);
     private static native void closeHardware(long address);
+    static native long openVsyncShm(String path);
+    static native void updateVsyncShm(long address, long vsyncNs, long periodNs, long phaseOffsetNs);
+    static native void closeVsyncShm(long address);
 }

@@ -32,7 +32,7 @@ if ! worktree=$(git -C "$tree" rev-parse --show-toplevel 2>/dev/null) ||
 fi
 test "$(git -C "$tree" rev-parse HEAD)" = "$revision"
 for patch in android-physmem.patch mconsole-poweroff.patch arm64-guest-instruction-pointer.patch \
-        console-vt.patch mediacodec.patch vector-napi-budget.patch; do
+        console-vt.patch mediacodec.patch vector-napi-budget.patch vblank-sync.patch; do
     source_patch="$project/build-uml/$patch"
     if git -C "$tree" apply --check "$source_patch"; then
         git -C "$tree" apply "$source_patch"
@@ -42,6 +42,9 @@ for patch in android-physmem.patch mconsole-poweroff.patch arm64-guest-instructi
 done
 install -m644 "$project/build-uml/codec-kern.c" "$tree/arch/um/drivers/ubuntuvm_codec_kern.c"
 install -m644 "$project/build-uml/codec-user.c" "$tree/arch/um/drivers/ubuntuvm_codec_user.c"
+install -m644 "$project/build-uml/vsync-shm.h" "$tree/arch/um/drivers/ubuntuvm_vsync_shm.h"
+install -m644 "$project/build-uml/vsync-kern.c" "$tree/arch/um/drivers/ubuntuvm_vsync_kern.c"
+install -m644 "$project/build-uml/vsync-user.c" "$tree/arch/um/drivers/ubuntuvm_vsync_user.c"
 
 cat > "$shim/clang" <<EOF
 #!/bin/sh
