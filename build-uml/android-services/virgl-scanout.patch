@@ -210,3 +210,17 @@
 +         vrend_resource_get_internal_format_override(dst_res) &&
        !(vrend_resource_needs_srgb_decode(src_res, info->src.format) ||
          vrend_resource_needs_srgb_encode(dst_res, info->dst.format));
+@@ -11604,8 +11653,10 @@
+-   if (ctx == vrend_state.current_ctx && ctx->ctx_switch_pending == false)
+-      return true;
+-
++   /* Consecutive submissions can reuse the active guest context. Reject
++    * a previous decode error even when no hardware switch is needed. */
+    if (ctx->ctx_id != 0 && ctx->in_error) {
+       return false;
+    }
++
++   if (ctx == vrend_state.current_ctx && ctx->ctx_switch_pending == false)
++      return true;
+ 
+    ctx->ctx_switch_pending = true;

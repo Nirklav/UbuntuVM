@@ -572,7 +572,23 @@ diff --git a/contrib/vhost-user-gpu/virgl.c b/contrib/vhost-user-gpu/virgl.c
  static void
  virgl_cmd_ctx_attach_resource(VuGpu *g,
                                struct virtio_gpu_ctrl_command *cmd)
-@@ -582,7 +616,14 @@
+@@ -498,6 +532,15 @@
+ void vg_virgl_process_cmd(VuGpu *g, struct virtio_gpu_ctrl_command *cmd)
+ {
++#if defined(UBUNTUVM_UML_VIRGL) && defined(__ANDROID__)
++    /* vrend_decode_ctx_submit_cmd selects the guest context itself. Avoid
++     * bouncing through ctx0 between consecutive submits. Real switches
++     * still pass through uml_virgl_make_current, including scanout reads. */
++    if (cmd->cmd_hdr.type != VIRTIO_GPU_CMD_SUBMIT_3D) {
++        virgl_renderer_force_ctx_0();
++    }
++#else
+     virgl_renderer_force_ctx_0();
++#endif
+     switch (cmd->cmd_hdr.type) {
+     case VIRTIO_GPU_CMD_CTX_CREATE:
+         virgl_cmd_context_create(g, cmd);
+@@ -582,7 +625,14 @@
  
      g_debug("Creating fence id:%" PRId64 " type:%d",
              cmd->cmd_hdr.fence_id, cmd->cmd_hdr.type);
@@ -588,7 +604,7 @@ diff --git a/contrib/vhost-user-gpu/virgl.c b/contrib/vhost-user-gpu/virgl.c
  }
  
  static void
-@@ -607,6 +648,12 @@
+@@ -607,6 +657,12 @@
      }
  }
  
@@ -601,7 +617,7 @@ diff --git a/contrib/vhost-user-gpu/virgl.c b/contrib/vhost-user-gpu/virgl.c
  #if defined(VIRGL_RENDERER_CALLBACKS_VERSION) && \
      VIRGL_RENDERER_CALLBACKS_VERSION >= 2
  static int
-@@ -660,3 +707,4 @@
+@@ -660,3 +716,4 @@
  
      return true;
  }
