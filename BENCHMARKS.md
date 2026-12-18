@@ -138,6 +138,31 @@ The spare was ready for **667 of 671 rotations**. Each miss followed another rot
 
 The spare defaults to off. Run `adb shell setprop debug.uvm.scanout_spare 1` before starting the VM to enable it. Set the value to `0` and restart the VM to return to normal handling. The diagnostic builds switched modes during capture. Local logs and Perfetto traces use the names `build/adb-diagnostics/spares.*` and `build/adb-diagnostics/rescued.*`.
 
+#### Mesa DRI3 and Mutter back-buffer selection (`A → B → C → A`)
+
+Inspecting Mesa 25.2.8 (`src/gallium/frontends/dri/loader_dri3_helper.c`) and Mutter 46.2 (`cogl/cogl/winsys/cogl-onscreen-glx.c`, `src/backends/meta-stage-impl.c`) explained the `A → B → A` pattern. Before painting a frame, Mutter queries `GLX_BACK_BUFFER_AGE_EXT`, which calls `loader_dri3_query_buffer_age()` and `dri3_find_back()`. Mesa explicitly prefers the idle back buffer with the highest `last_swap` (`buffer->last_swap > best_swap`) to minimize buffer age. Because Xorg emits `PresentIdleNotify` as soon as the guest virtual display flips to `B`, Mesa marks `A` idle and immediately reuses it even while Android SurfaceFlinger is still presenting `A`. Mesa 25.2.8 exposes no `drirc` or environment option to change this MRU ordering (`prefer_back_buffer_reuse` only applies to multi-GPU `DRI_PRIME` and only avoids `current_back_id`).
+
+To test strict three-buffer rotation (`A → B → C → A`) without modifying system Mesa, a temporary `LD_PRELOAD` probe on `org.gnome.Shell@x11.service` intercepted `xcb_present_pixmap`, `xcb_poll_for_special_event`, `xcb_wait_for_special_event`, and `xcb_unregister_for_special_event`. In page-flip mode, it held at most one `PresentIdleNotify` for the two most recently presented pixmaps until a third pixmap was presented, and released it immediately if `xcb_wait_for_special_event` was entered so Mesa would never block.
+
+Two 12-gesture runs on the SM-F971B at 1920 × 1200 and 120 Hz (24 four-second selection drags total, alternating `0 1 1 0 1 0 0 1 0 1 1 0` with normal Android scanout handling and `debug.uvm.gpu=0`) produced the following combined results (12 normal gestures vs 12 delayed-idle gestures). Perfetto FPS excludes the first 250 ms of each gesture.
+
+| Metric | Normal MRU (`A → B → A`) | Delayed idle (`A → B → C → A`) |
+| --- | ---: | ---: |
+| Direct submissions | 3,969 | 4,310 |
+| `A → B → A` transitions | 2,357 | 0 |
+| `A → B → C → A` transitions | 471 | 4,274 |
+| Forced unblocks (`xcb_wait_for_special_event`) | 0 | 0 |
+| Writes to still-published resources | 2,498 | 1,865 |
+| Scanout rotations (GPU preservation copies) | 845 | 251 |
+| GNOME GL waits over 8.33 ms | 94 | 0 |
+| GL wait p50 / p95, ms | 2.70 / 7.86 | 2.73 / 5.81 |
+| VirGL submit p50 / p95, ms | 0.16 / 3.85 | 0.13 / 3.10 |
+| Submit start to callback p50 / p95, ms | 6.36 / 9.34 | 4.95 / 9.25 |
+| Mean displayed FPS (Run 1 / Run 2 / Combined) | 81.28 / 79.05 / 80.16 | 85.68 / 83.28 / 84.48 |
+| Peak gesture FPS | 95.90 | 106.48 |
+
+Both runs independently gained +4.2 to +4.4 FPS (+5.4%), cut scanout preservation copies by 70.3%, eliminated all 94 GL waits over 8.33 ms, and required zero forced unblocks and zero extra GPU memory. Local traces and logs are saved as `build/adb-diagnostics/dri-bench*.{pftrace,txt}`, `dri-virgl*.log`, and `dri-x11*.log`.
+
 ## Firefox playback
 
 On the Galaxy SM-F971B with four guest vCPUs, software decoding dropped fewer frames in Firefox than the MediaCodec bridge on the same H.264 1080p60 clip. The two 24-second trials per mode ran in software, MediaCodec, MediaCodec, software order with muted audio. Android reported `c2.qti.avc.decoder` for both MediaCodec trials. [Big Buck Bunny test clip](https://github.com/chthomos/video-media-samples/blob/master/big-buck-bunny-1080p-60fps-30sec.mp4)
