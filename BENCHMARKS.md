@@ -26,7 +26,29 @@ A temporary GNOME Shell extension recorded Clutter stage before-update, before-p
 
 At 60 Hz, for gaps longer than 30 ms between paint starts, the median time from the previous paint start to its Present completion was 27.3 / 27.7 ms. The median time from completion to the next paint was 8.0 / 7.6 ms. Stage update duration was 1.9 / 2.9 ms and overlaps the first interval. Present includes GPU work and display scheduling. These measurements cannot isolate Xorg CPU time or the reason for each Mutter wakeup.
 
-At 120 Hz, 1,359 of 2,229 consecutive Present completions across the full bursts advanced the media stream counter by two refreshes. Two-period intervals were therefore common on the guest side. The next useful measurement is the time between GPU completion and Xorg page flip notification relative to Mutter's target presentation time.
+#### Why frames span two refresh periods
+
+At 120 Hz the next virtual vblank arrives 8.33 ms after the previous Present UST. In the six full drag bursts, 865 intervals advanced the X11 media stream counter by one, 1,359 by two and five by three. All compositor Present completions reported Flip. The two-period cadence is already visible in the guest.
+
+| Median relative to the previous Present UST, ms | One period | Two periods |
+| --- | ---: | ---: |
+| Mutter before-update | −9.98 | +3.74 |
+| Mutter before-paint | −9.28 | +4.21 |
+| VirGL receives the compositor draw | −8.13 | +4.65 |
+| VirGL creates the draw fence | −7.85 | +5.16 |
+| VirGL processes the fence callback | −2.86 | +9.38 |
+| Backend sends the direct buffer | +1.52 | +9.79 |
+| Xorg Present UST | +8.33 | +16.67 |
+
+Mutter began painting ahead of the previous Present UST in 788 of 865 single-period intervals. In 1,344 of 1,359 two-period intervals it began later, leaving a median of 4.12 ms until the next tick. Paint to fence callback took 6.46 ms at the median in this group. Fence creation to callback was similar across groups at 5.28 and 5.38 ms. **The main difference was how early work started relative to vblank.** At 90 Hz the pattern repeated. In 463 of 464 two-period intervals painting started after the preceding Present UST.
+
+In an estimated 1,169 two-period cases at 120 Hz the first tick fell between fence creation and callback. Another 98 had already reached that tick at fence creation. The callback preceded the tick in the remaining 92. The median callback-to-send delay for two-period frames was 0.20 ms. Only 234 of the 1,359 first ticks overlapped a VirGL submission from Xorg. The traces provide little evidence for a systematic extra period spent holding a ready frame in Xorg.
+
+The guest uses [virtio-gpu atomic flush](https://github.com/zalexdev/linux-um-arm64/blob/32e5e10b81d8882bdaf77b71e4106a941840c750/drivers/gpu/drm/virtio/virtgpu_display.c#L145-L157) to arm the flip event for vblank when available. Present UST timestamps that refresh. The host send is a separate observation. [The renderer integration](build-uml/android-services/uml-virgl.inc.c#L718-L757) processes worker notifications on the GLib main loop. Callback latency includes GPU work, worker wakeup and event processing. The exported Android buffer fence covers a different point in the pipeline.
+
+The local analysis (`python flip.py 120 120b` or `python flip.py 90 90b` in `build/adb-diagnostics`) pairs events in order within each burst. Each paint had one draw submission, two compositor fences and one direct send. The table uses the first fence. Guest-only comparisons use a shared clock. For host events, the minimum draw arrival minus before-paint per burst estimates the clock offset assuming negligible minimum transit time. These offsets spanned 0.11 ms at 120 Hz. They may bias host events early. Even excluding cases with either fence endpoint within 0.5 ms of the first tick, 935 intervals still straddled it.
+
+To distinguish intentional pacing from late wakeups or late damage, record Mutter's target time, dispatch and redraw request alongside X Present target MSC and DRM event arming. Timestamp the worker's return from the fence wait separately from main-loop retirement to isolate GPU completion delay.
 
 Local captures in `build/adb-diagnostics` include `uvm-hz*-drag.pftrace`, `profile-hz*-drag.log`, the guest probe `hz.py` and `hz-analysis.py`. The diagnostic install used a separate disk. The release build excludes these probes.
 
