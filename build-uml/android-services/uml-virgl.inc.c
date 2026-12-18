@@ -605,7 +605,10 @@ static int uml_virgl_make_current(void *opaque, int scanout,
      * including the renderer's internal blitter. No CPU wait on a page flip. */
     GLsync producer = NULL;
     EGLContext previous = eglGetCurrentContext();
-    if (previous != EGL_NO_CONTEXT && previous != context &&
+    /* Each renderer context always uses the same surface. Only a switch
+     * can expose storage replaced by another rendering context. */
+    if (previous == context && context != EGL_NO_CONTEXT) return 0;
+    if (previous != EGL_NO_CONTEXT &&
         (uml_virgl_has_images(gl) || gl->detached)) {
         if (context != EGL_NO_CONTEXT)
             producer = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
