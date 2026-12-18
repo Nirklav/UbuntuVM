@@ -107,6 +107,14 @@ The inner `GL_TIME_ELAPSED_EXT` query reported 1.79 ms for those commands. The w
 
 Local diagnostic files under `build/adb-diagnostics` include `gpuA` through `gpuE` logs and traces, `gpu-pairs.*`, `gpu-analysis.py`, `gpu2-analysis.py`, `gpu-pairs.py`, `gpu.cfg` and the two sets of GPU probe patches. The production renderer is unchanged. A follow-up could select rotation only when the expected wait exceeds the copy cost.
 
+#### Skipping preservation copies on full clears
+
+The Android scanout callback now distinguishes unconditional full color clears from writes that may need the old pixels. A full clear can rotate away from a pending release and bind replacement storage without copying. Ordinary draws retain the previous behavior because a draw can leave pixels untouched even with a full-size viewport.
+
+On the SM-F971B a diagnostic 128 × 128 EGLImage test cleared replacement storage to green, rotated again with preservation and cleared a 64 × 64 rectangle to red. Readback confirmed red inside the rectangle and green outside, with no GL errors. This test exercised the storage callback directly. A separate WSL test checked the VirGL clear predicates.
+
+At 1920 × 1200, three five-second GNOME selection drags produced 1,163 direct submissions, 654 writes to still-published images and 181 preservation copies. Calendar and overview interactions produced 132 direct submissions, 95 such writes and five copies. Every first write to a still-published image was a draw. **The clear optimization saved zero copies in these workloads.** The diagnostic logs are in `build/adb-diagnostics/overwrite-{boot,drag,shell}.log`.
+
 ## Firefox playback
 
 On the Galaxy SM-F971B with four guest vCPUs, software decoding dropped fewer frames in Firefox than the MediaCodec bridge on the same H.264 1080p60 clip. The two 24-second trials per mode ran in software, MediaCodec, MediaCodec, software order with muted audio. Android reported `c2.qti.avc.decoder` for both MediaCodec trials. [Big Buck Bunny test clip](https://github.com/chthomos/video-media-samples/blob/master/big-buck-bunny-1080p-60fps-30sec.mp4)

@@ -8,6 +8,10 @@
 #include <android/hardware_buffer.h>
 #include <poll.h>
 
+#if VIRGL_ANDROID_SCANOUT != 2
+#error Rebuild virglrenderer with the matching virgl-scanout.patch
+#endif
+
 typedef struct UmlScanoutImage {
     struct UmlVirgl *gl;
     AHardwareBuffer *buffer;
@@ -102,7 +106,7 @@ static void uml_virgl_destroy_image(void *opaque)
 static EGLImageKHR uml_virgl_allocate_image(UmlVirgl *gl, AHardwareBuffer **buffer,
                                              uint32_t width, uint32_t height);
 
-static void uml_virgl_check_release(UmlScanoutImage *image);
+static void uml_virgl_check_release(UmlScanoutImage *image, bool allow_wait);
 
 /* The destination is bound on entry. Private storage and retry imports
  * also use this path, so never change the guest texture's sampler state. */
@@ -139,9 +143,10 @@ static void uml_virgl_bind_sibling(EGLImageKHR native, GLuint sibling)
 }
 
 /* SurfaceFlinger may hold the front buffer until we submit its replacement.
- * Keep the VirGL texture name and copy undamaged pixels from the old sibling.
+ * Keep the VirGL texture name. Only a guaranteed full overwrite can skip
+ * preserving the old sibling's pixels.
  * Only reuse orphaned desktop buffers after their release fence signalled. */
-static bool uml_virgl_rotate_image(UmlScanoutImage *image)
+static bool uml_virgl_rotate_image(UmlScanoutImage *image, bool overwrite)
 {
     UmlVirgl *gl = image->gl;
     AHardwareBuffer *buffer = NULL;
@@ -168,15 +173,15 @@ static bool uml_virgl_rotate_image(UmlScanoutImage *image)
     uml_virgl_bind_sibling(native, sibling);
     if (glGetError() != GL_NO_ERROR) goto fail;
     bool copied = false;
-    if (gl->copy_image && image->buffer) {
+    if (!overwrite && gl->copy_image && image->buffer) {
         glCopyImageSubData(image->sibling, GL_TEXTURE_2D, 0, 0, 0, 0,
                            sibling, GL_TEXTURE_2D, 0, 0, 0, 0, image->width, image->height, 1);
         copied = glGetError() == GL_NO_ERROR;
         if (!copied) gl->copy_image = false;
     }
-    if (!copied && !uml_virgl_copy_pixels(image, false)) goto fail;
+    if (!overwrite && !copied && !uml_virgl_copy_pixels(image, false)) goto fail;
 
-    /* Only replace the original storage once the complete copy is ready. */
+    /* Keep the original storage until the replacement is ready. */
     glBindTexture(GL_TEXTURE_2D, image->texture);
     glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, native);
     if (glGetError() != GL_NO_ERROR) goto fail;
@@ -196,7 +201,7 @@ fail:
     return false;
 }
 
-static bool uml_virgl_before_write(void *opaque, bool retire)
+static bool uml_virgl_before_write(void *opaque, bool retire, bool overwrite)
 {
     UmlScanoutImage *image = opaque;
     UmlVirgl *gl = image->gl;
@@ -213,13 +218,14 @@ static bool uml_virgl_before_write(void *opaque, bool retire)
         while (index < ARRAY_SIZE(gl->images) && gl->images[index]) index++;
         if (index == ARRAY_SIZE(gl->images)) return true;
     } else if (!retire) {
-        if (image->published) uml_virgl_check_release(image);
+        /* A full clear can start in fresh storage without waiting for Android. */
+        if (image->published) uml_virgl_check_release(image, !overwrite);
         if (!image->published) return true;
     }
     GLint texture;
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
     bool ok = glGetError() == GL_NO_ERROR;
-    bool imported = ok && !retire && uml_virgl_rotate_image(image);
+    bool imported = ok && !retire && uml_virgl_rotate_image(image, overwrite);
     if (ok && !imported && !retry) {
         glBindTexture(GL_TEXTURE_2D, image->texture);
         ok = uml_virgl_copy_pixels(image, true);
@@ -336,7 +342,7 @@ static bool uml_virgl_wait_release(UmlVirgl *gl, int fd)
 /* A batch of guest commands can run before GLib dispatches the release
  * socket or fence. Consume only complete release packets at the head of
  * the desktop queue. ACKs and fallback requests must stay on the main loop. */
-static void uml_virgl_check_release(UmlScanoutImage *image)
+static void uml_virgl_check_release(UmlScanoutImage *image, bool allow_wait)
 {
     UmlHardwarePool *pool = &image->gl->desktop;
     for (unsigned i = 0; i < ARRAY_SIZE(pool->slots); i++) {
@@ -356,7 +362,7 @@ static void uml_virgl_check_release(UmlScanoutImage *image)
             struct pollfd ready = { .fd = slot->release_fd, .events = POLLIN };
             int status = poll(&ready, 1, 0);
             if ((status == 1 && ready.revents == POLLIN) ||
-                (status == 0 && uml_virgl_wait_release(image->gl, ready.fd))) {
+                (status == 0 && allow_wait && uml_virgl_wait_release(image->gl, ready.fd))) {
                 g_source_remove(slot->release_watch);
                 uml_virgl_finish_release(slot, true);
             }

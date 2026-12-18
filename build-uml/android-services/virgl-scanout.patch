@@ -6,9 +6,9 @@
  VIRGL_EXPORT int virgl_renderer_resource_import_eglimage(struct virgl_renderer_resource_create_args *args, void *image);
 +/* Android scanout. A write may orphan the EGLImage. Final destruction
 + * can occur after guest unref, while a context still holds a surface. */
-+#define VIRGL_ANDROID_SCANOUT 1
++#define VIRGL_ANDROID_SCANOUT 2
 +VIRGL_EXPORT void virgl_renderer_watch_scanout(uint32_t handle, void *data,
-+    bool (*write)(void *, bool), void (*destroy)(void *));
++    bool (*write)(void *, bool retire, bool overwrite), void (*destroy)(void *));
  VIRGL_EXPORT void virgl_renderer_resource_unref(uint32_t res_handle);
  
  VIRGL_EXPORT void virgl_renderer_resource_set_priv(uint32_t res_handle, void *priv);
@@ -19,7 +19,7 @@
  
     GLuint gl_id;
 +   void *scanout;
-+   bool (*scanout_write)(void *, bool);
++   bool (*scanout_write)(void *, bool, bool);
 +   void (*scanout_destroy)(void *);
     GLenum target;
  
@@ -31,7 +31,7 @@
  }
  
 +void virgl_renderer_watch_scanout(uint32_t handle, void *data,
-+                                   bool (*write)(void *, bool), void (*destroy)(void *))
++                                   bool (*write)(void *, bool retire, bool overwrite), void (*destroy)(void *))
 +{
 +   struct virgl_resource *res = virgl_resource_lookup(handle);
 +   struct vrend_resource *gr = (struct vrend_resource *)res->pipe_resource;
@@ -45,7 +45,7 @@
     struct virgl_resource *res = virgl_resource_lookup(res_handle);
 --- a/src/vrend/vrend_renderer.c
 +++ b/src/vrend/vrend_renderer.c
-@@ -2305,6 +2305,22 @@
+@@ -2305,6 +2305,36 @@
     glWaitSync(sync, 0, GL_TIMEOUT_IGNORED);
     glDeleteSync(sync);
  }
@@ -54,13 +54,27 @@
 + * draw/clear lifetime, so remove them from direct presentation up front. */
 +static bool scanout_write(struct vrend_resource *res, bool retire)
 +{
-+   return !res->scanout || res->scanout_write(res->scanout, retire);
++   return !res->scanout || res->scanout_write(res->scanout, retire, false);
 +}
 +
-+static bool scanout_draw(struct vrend_sub_context *sub)
++/* Imported scanouts have one level and one layer. Only discard for an
++ * unconditional color clear. A full viewport or damage rectangle does
++ * not guarantee coverage by a draw. */
++static bool scanout_color(struct vrend_surface *surf, bool full_clear)
++{
++   struct vrend_resource *res = surf->texture;
++   if (!res->scanout)
++      return true;
++   bool overwrite = full_clear && !surf->level && !surf->first_layer &&
++                    !surf->last_layer && !surf->nr_samples &&
++                    surf->gl_id == res->gl_id;
++   return res->scanout_write(res->scanout, false, overwrite);
++}
++
++static bool scanout_draw(struct vrend_sub_context *sub, bool full_clear)
 +{
 +   for (unsigned i = 0; i < sub->nr_cbufs; ++i)
-+      if (sub->surf[i] && !scanout_write(sub->surf[i]->texture, false))
++      if (sub->surf[i] && !scanout_color(sub->surf[i], full_clear))
 +         return false;
 +   return !sub->zsurf || scanout_write(sub->zsurf->texture, false);
 +}
@@ -68,7 +82,7 @@
  
  int vrend_create_surface(struct vrend_context *ctx,
                           uint32_t handle, struct vrend_resource *res,
-@@ -2314,6 +2330,9 @@
+@@ -2314,6 +2344,9 @@
  {
     struct vrend_surface *surf;
     uint32_t ret_handle;
@@ -78,7 +92,7 @@
  
     surf = CALLOC_STRUCT(vrend_surface);
     if (!surf)
-@@ -3813,6 +3832,8 @@
+@@ -3813,6 +3846,8 @@
           return EINVAL;
        }
  
@@ -87,16 +101,21 @@
        if (has_bit(res->storage_bits, VREND_STORAGE_GL_TEXTURE)) {
           uint16_t first_layer = layers_or_offset & 0xffff;
           uint16_t last_layer = (layers_or_offset >> 16) & 0xffff;
-@@ -4807,6 +4828,8 @@
+@@ -4807,6 +4842,13 @@
     if (ctx->ctx_switch_pending)
        vrend_finish_context_switch(ctx);
  
-+   if (!scanout_draw(sub_ctx))
++   /* vrend_clear disables scissor and unmasks every color component.
++    * Other attachments can restrict the effective framebuffer size. */
++   bool full_clear = (buffers & PIPE_CLEAR_COLOR) == PIPE_CLEAR_COLOR0 &&
++                     sub_ctx->nr_cbufs == 1 && !sub_ctx->zsurf &&
++                     !sub_ctx->cond_render_q_id;
++   if (!scanout_draw(sub_ctx, full_clear))
 +      return;
     vrend_update_frontface_state(sub_ctx);
     if (sub_ctx->stencil_state_dirty)
        vrend_update_stencil_state(sub_ctx);
-@@ -4867,6 +4890,8 @@
+@@ -4867,6 +4909,8 @@
  {
     GLenum format, type;
  
@@ -105,25 +124,28 @@
     enum virgl_formats fmt = res->base.format;
     format = tex_conv_table[fmt].glformat;
     type = tex_conv_table[fmt].gltype;
-@@ -4912,6 +4937,8 @@
-       return;
+@@ -4920,4 +4964,11 @@
     }
  
-+   if (!scanout_write(surf->texture, false))
++   bool full_clear = (buffers & PIPE_CLEAR_COLOR0) &&
++                     (!render_condition_enabled || !sub_ctx->cond_render_q_id) &&
++                     !dstx && !dsty && width == surf->texture->base.width0 &&
++                     height == surf->texture->base.height0;
++   if (!scanout_color(surf, full_clear))
 +      return;
-    if (!vrend_format_can_render(surf->format) &&
-        !vrend_format_is_ds(surf->format)) {
-       vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_FORMAT,
-@@ -5933,6 +5960,8 @@
++
+    if (render_condition_enabled == false)
+       vrend_pause_render_condition(ctx, true);
+@@ -5933,6 +5984,8 @@
     if (ctx->ctx_switch_pending)
        vrend_finish_context_switch(ctx);
  
-+   if (!scanout_draw(sub_ctx))
++   if (!scanout_draw(sub_ctx, false))
 +      return EINVAL;
     vrend_update_frontface_state(sub_ctx);
     if (ctx->sub->stencil_state_dirty)
        vrend_update_stencil_state(sub_ctx);
-@@ -8665,7 +8694,9 @@
+@@ -8665,7 +8718,9 @@
     const bool format_can_texture_storage = has_feature(feat_texture_storage) &&
          (tex_conv_table[format].flags & VIRGL_TEXTURE_CAN_TEXTURE_STORAGE);
  
@@ -134,7 +156,7 @@
        gr->storage_bits |= VREND_STORAGE_GL_IMMUTABLE;
  
     if (!image_oes) {
-@@ -8820,6 +8851,6 @@
+@@ -8820,6 +8875,6 @@
     }
  
 -   if (!format_can_texture_storage) {
@@ -142,7 +164,7 @@
        glTexParameteri(gr->target, GL_TEXTURE_BASE_LEVEL, 0);
        glTexParameteri(gr->target, GL_TEXTURE_MAX_LEVEL, pr->last_level);
     }
-@@ -8901,6 +8932,8 @@
+@@ -8901,6 +8956,8 @@
  
  void vrend_renderer_resource_destroy(struct vrend_resource *res)
  {
@@ -151,7 +173,7 @@
     if (has_bit(res->storage_bits, VREND_STORAGE_GL_TEXTURE)) {
        glDeleteTextures(1, &res->gl_id);
     } else if (has_bit(res->storage_bits, VREND_STORAGE_GL_BUFFER)) {
-@@ -9279,6 +9312,8 @@
+@@ -9279,6 +9336,8 @@
  {
     void *data;
  
@@ -160,7 +182,7 @@
     if ((is_only_bit(res->storage_bits, VREND_STORAGE_GUEST_MEMORY) ||
         has_bit(res->storage_bits, VREND_STORAGE_HOST_SYSTEM_MEMORY)) && res->iov) {
        return vrend_copy_iovec(iov, num_iovs, info->offset,
-@@ -9339,7 +9374,11 @@
+@@ -9339,7 +9398,11 @@
           need_temp = true;
        }
  
@@ -173,7 +195,7 @@
           need_temp = true;
  
        if (vrend_state.use_core_profile == true &&
-@@ -10678,6 +10717,8 @@
+@@ -10678,6 +10741,8 @@
        vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, dst_handle);
        return;
     }
@@ -182,7 +204,7 @@
  
     if (!resource_contains_box(src_res, src_box, src_level)) {
        vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_CMD_BUFFER, src_handle);
-@@ -10714,6 +10755,10 @@
+@@ -10714,6 +10779,10 @@
     if (dst_res->egl_image)
        comp_flags ^= VREND_COPY_COMPAT_FLAG_ONE_IS_EGL_IMAGE;
  
@@ -193,7 +215,7 @@
 +          vrend_resource_get_internal_format_override(dst_res) &&
         format_is_copy_compatible(src_res->base.format,dst_res->base.format, comp_flags) &&
         src_res->base.nr_samples == dst_res->base.nr_samples) {
-@@ -11209,6 +11254,8 @@
+@@ -11209,6 +11278,8 @@
        vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, dst_handle);
        return;
     }
@@ -202,7 +224,7 @@
  
     if (ctx->in_error)
        return;
-@@ -11281,5 +11328,7 @@
+@@ -11281,5 +11352,7 @@
      * must have it applied manually in a shader, i.e. require following the
      * vrend_renderer_blit_int() path. */
     bool eglimage_copy_compatible =
@@ -210,7 +232,7 @@
 +         vrend_resource_get_internal_format_override(dst_res) &&
        !(vrend_resource_needs_srgb_decode(src_res, info->src.format) ||
          vrend_resource_needs_srgb_encode(dst_res, info->dst.format));
-@@ -11604,8 +11653,10 @@
+@@ -11604,8 +11677,10 @@
 -   if (ctx == vrend_state.current_ctx && ctx->ctx_switch_pending == false)
 -      return true;
 -
