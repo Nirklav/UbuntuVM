@@ -43,6 +43,8 @@ typedef struct UmlVirgl {
     EGLConfig config;
     EGLSurface surface;
     EGLContext base;
+    GThread *render_thread;
+    guint fence_watch;
     guint poll;
     GLuint read_fbo;
     uint32_t *pixels;
@@ -591,6 +593,13 @@ static int uml_virgl_make_current(void *opaque, int scanout,
     UmlVirgl *gl = ((VuGpu *)opaque)->uml_gl;
     EGLSurface surface = context == EGL_NO_CONTEXT ? EGL_NO_SURFACE : gl->surface;
 
+    /* The fence worker only waits on shared sync objects. Never touch the
+     * render thread's scanout state or attachments from that context. */
+    if (gl->render_thread && g_thread_self() != gl->render_thread) {
+        return eglMakeCurrent(gl->display, EGL_NO_SURFACE, EGL_NO_SURFACE,
+                              context) ? 0 : -EIO;
+    }
+
 #ifdef __ANDROID__
     /* Order the compositor's acquire fence after all shared-context writes,
      * including the renderer's internal blitter. No CPU wait on a page flip. */
@@ -620,6 +629,21 @@ static int uml_virgl_make_current(void *opaque, int scanout,
     return current ? 0 : -EIO;
 }
 
+static gboolean uml_virgl_fences_ready(gint fd, GIOCondition condition, gpointer opaque)
+{
+    VuGpu *gpu = opaque;
+
+    if (condition & (G_IO_ERR | G_IO_HUP | G_IO_NVAL)) {
+        gpu->uml_gl->fence_watch = 0;
+        uml_virgl_schedule_poll(gpu);
+        return G_SOURCE_REMOVE;
+    }
+    /* The renderer drains its own eventfd and retires fences here, on
+     * the same main loop that owns the virtqueue. */
+    virgl_renderer_poll();
+    return G_SOURCE_CONTINUE;
+}
+
 int uml_virgl_renderer_init(VuGpu *gpu, void (*write_fence)(void *, uint32_t))
 {
     static struct virgl_renderer_callbacks callbacks = {
@@ -629,8 +653,22 @@ int uml_virgl_renderer_init(VuGpu *gpu, void (*write_fence)(void *, uint32_t))
         .make_current = uml_virgl_make_current,
     };
 
+    UmlVirgl *gl = gpu->uml_gl;
+    int flags = gl->surface == EGL_NO_SURFACE ? VIRGL_RENDERER_THREAD_SYNC : 0;
+
+    gl->render_thread = g_thread_self();
     callbacks.write_fence = write_fence;
-    return virgl_renderer_init(gpu, 0, &callbacks);
+    int ret = virgl_renderer_init(gpu, flags, &callbacks);
+    if (ret) return ret;
+
+    /* THREAD_SYNC is a hint. A renderer without a worker needs our timer. */
+    int fd = virgl_renderer_get_poll_fd();
+    if (fd >= 0) {
+        gl->fence_watch = g_unix_fd_add(fd, G_IO_IN | G_IO_ERR | G_IO_HUP | G_IO_NVAL,
+                                        uml_virgl_fences_ready, gpu);
+    }
+    info_report("UML VirGL fences: %s", gl->fence_watch ? "eventfd" : "timer");
+    return 0;
 }
 
 static gboolean uml_virgl_poll(gpointer opaque)
@@ -647,7 +685,7 @@ static gboolean uml_virgl_poll(gpointer opaque)
 
 void uml_virgl_schedule_poll(VuGpu *gpu)
 {
-    if (!gpu->uml_gl->poll) {
+    if (!gpu->uml_gl->fence_watch && !gpu->uml_gl->poll) {
         gpu->uml_gl->poll = g_timeout_add(1, uml_virgl_poll, gpu);
     }
 }
@@ -658,6 +696,7 @@ static void uml_virgl_destroy(VuGpu *gpu)
     struct virtio_gpu_ctrl_command *cmd, *next;
 
     if (gpu->virgl_inited) {
+        if (gl->fence_watch) g_source_remove(gl->fence_watch);
         if (gl->poll) g_source_remove(gl->poll);
         virgl_renderer_force_ctx_0();
         glDeleteFramebuffers(1, &gl->read_fbo);
