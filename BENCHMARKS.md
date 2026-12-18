@@ -48,7 +48,27 @@ The guest uses [virtio-gpu atomic flush](https://github.com/zalexdev/linux-um-ar
 
 The local analysis (`python flip.py 120 120b` or `python flip.py 90 90b` in `build/adb-diagnostics`) pairs events in order within each burst. Each paint had one draw submission, two compositor fences and one direct send. The table uses the first fence. Guest-only comparisons use a shared clock. For host events, the minimum draw arrival minus before-paint per burst estimates the clock offset assuming negligible minimum transit time. These offsets spanned 0.11 ms at 120 Hz. They may bias host events early. Even excluding cases with either fence endpoint within 0.5 ms of the first tick, 935 intervals still straddled it.
 
-To distinguish intentional pacing from late wakeups or late damage, record Mutter's target time, dispatch and redraw request alongside X Present target MSC and DRM event arming. Timestamp the worker's return from the fence wait separately from main-loop retirement to isolate GPU completion delay.
+#### Fence delivery and scheduling experiments
+
+On 18 December 2026 a separate debug installation on the same phone recorded monotonic timestamps around the worker's blocking GL wait and on entry to the renderer's fence retirement callback. The probe used the first of each pair of GNOME submit fences. The wait includes driver and thread scheduling time. Its return bounds GPU completion from above. The measurements below are comparisons within this installation. The earlier release series used different instrumentation.
+
+At 1920 × 1200 and 120 Hz, twelve four-second drags alternated between normal eventfd handling (A) and also checking the eventfd before each VirGL command while fences were pending (B). The sequence was ABBA BAAB ABBA. The first 250 ms of each drag were excluded. The six adjacent pairs split evenly on which mode displayed more FPS.
+
+| Metric | Normal | Extra checks |
+| --- | ---: | ---: |
+| Displayed FPS, mean | 79.08 | 81.21 |
+| Sampled draw fences | 1,798 | 1,919 |
+| Blocking wait p50 / p95, ms | 2.68 / 8.98 | 2.67 / 8.34 |
+| Wait return to callback p50 / p95, ms | 0.041 / 1.227 | 0.040 / 0.899 |
+| Before fence creation to callback p50 / p95, ms | 5.07 / 10.14 | 4.82 / 11.33 |
+
+Extra checks reduced the tail of notification latency but increased p95 for the full fence path. The default remains unchanged.
+
+With normal fence handling, a temporary GNOME Shell extension tried two ways of requesting work after every stage update. Three five-second drags per condition gave 91.7 displayed FPS with `schedule_update()`, 85.4 with `queue_redraw()` and 92.6 with normal scheduling. Forced redraw also kept emitting frames between gestures. These short sequential trials show no reliable benefit from either intervention.
+
+In the normal trial, 560 of 1,027 single-period frames and 22 of 340 double-period frames began painting before the preceding Present UST. Overlap is already possible. Using the same clock alignment method with the start of fence creation as the host marker, the first virtual vblank fell inside the worker wait in an estimated 269 of 340 double-period intervals. Only 21 fell between wait return and callback. This makes the wait and the time available before vblank higher priorities than callback dispatch. Exact attribution still needs the GPU signal timestamp, Mutter target and redraw request, X Present target MSC and DRM event arming.
+
+Local files in `build/adb-diagnostics` include `probe-virgl.patch`, `probe-qemu.patch`, `f-pairs.*`, `pair.py`, `f-{schedule,redraw,normal}.*` and `fence-align.py`. The first exploratory trace (`f-base`) had a truncated first drag and was excluded from the FPS comparison.
 
 Local captures in `build/adb-diagnostics` include `uvm-hz*-drag.pftrace`, `profile-hz*-drag.log`, the guest probe `hz.py` and `hz-analysis.py`. The diagnostic install used a separate disk. The release build excludes these probes.
 
