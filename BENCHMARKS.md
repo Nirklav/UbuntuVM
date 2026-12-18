@@ -10,6 +10,26 @@ FFmpeg decoded 480 frames of 1080p60 H.264 in 8.0 s with software decoding and i
 
 Traces and summaries are in the local `build/adb-diagnostics/guest-display-bench` directory.
 
+### UML virtual refresh rate and frame pacing
+
+On 18 December 2026 the SM-F971B displayed **72.3 FPS at 120 Hz** during GNOME desktop selection drags at 1920 × 1200, up from 56.5 FPS at 60 Hz. At 90 Hz it displayed 71.4 FPS. The difference between the two higher rates was small relative to variation across gestures.
+
+| Guest mode reported by Mutter | Mean displayed FPS | Android frame interval p95, ms | Mutter paint interval p95, ms | X Present interval p95, ms | Paint gaps over 30 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 59.885 Hz | 56.5 | 33.33 / 33.33 | 36.40 / 36.15 | 16.70 / 16.70 | 120 / 124 |
+| 89.999 Hz | 71.4 | 25.00 / 25.00 | 30.09 / 27.97 | 22.22 / 22.22 | 53 / 26 |
+| 119.999 Hz | 72.3 | 16.67 / 25.00 | 25.81 / 25.25 | 16.67 / 16.67 | 0 / 0 |
+
+The two passes ran in ascending and descending order. Each entry separated by a slash gives the two passes in that order. Each pass used three five-second drags per mode. Android FPS averages six gestures per mode, excluding the first 250 ms of each. Perfetto estimates presentation from the end of the SurfaceFlinger frame starting within 8 ms before the desktop layer's setBuffer, counting each presentation once. All 5,920 buffer submissions in the Android measurement windows used direct EGLImage scanout. No TRANSFER_FROM_HOST_3D commands completed in these windows.
+
+A temporary GNOME Shell extension recorded Clutter stage before-update, before-paint, after-paint and after-update signals. These expose frame clock dispatch through stage activity. A separate XCB client subscribed to Present CompleteNotify on the compositor window. Guest measurements use monotonic timestamps and the Present UST, with the first 250 ms excluded from each sustained burst. Paint and completion counts matched in all 18 bursts. Pairing by order is an estimate. Guest and Android windows were measured independently because their clocks differed.
+
+At 60 Hz, for gaps longer than 30 ms between paint starts, the median time from the previous paint start to its Present completion was 27.3 / 27.7 ms. The median time from completion to the next paint was 8.0 / 7.6 ms. Stage update duration was 1.9 / 2.9 ms and overlaps the first interval. Present includes GPU work and display scheduling. These measurements cannot isolate Xorg CPU time or the reason for each Mutter wakeup.
+
+At 120 Hz, 1,359 of 2,229 consecutive Present completions across the full bursts advanced the media stream counter by two refreshes. Two-period intervals were therefore common on the guest side. The next useful measurement is the time between GPU completion and Xorg page flip notification relative to Mutter's target presentation time.
+
+Local captures in `build/adb-diagnostics` include `uvm-hz*-drag.pftrace`, `profile-hz*-drag.log`, the guest probe `hz.py` and `hz-analysis.py`. The diagnostic install used a separate disk. The release build excludes these probes.
+
 ## Firefox playback
 
 On the Galaxy SM-F971B with four guest vCPUs, software decoding dropped fewer frames in Firefox than the MediaCodec bridge on the same H.264 1080p60 clip. The two 24-second trials per mode ran in software, MediaCodec, MediaCodec, software order with muted audio. Android reported `c2.qti.avc.decoder` for both MediaCodec trials. [Big Buck Bunny test clip](https://github.com/chthomos/video-media-samples/blob/master/big-buck-bunny-1080p-60fps-30sec.mp4)
