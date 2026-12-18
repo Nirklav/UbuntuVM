@@ -6,6 +6,7 @@
 
 #ifdef __ANDROID__
 #include <android/hardware_buffer.h>
+#include <poll.h>
 
 typedef struct UmlScanoutImage {
     struct UmlVirgl *gl;
@@ -59,6 +60,8 @@ typedef struct UmlVirgl {
     UmlScanoutImage *images[2 * UML_DISPLAY_BUFFER_COUNT];
     unsigned detached;
     bool storage_changed;
+    bool copy_image;
+    bool wait_release;
     bool logged_direct;
     UmlHardwarePool windows[UML_DISPLAY_WINDOW_COUNT];
 #endif
@@ -99,6 +102,42 @@ static void uml_virgl_destroy_image(void *opaque)
 static EGLImageKHR uml_virgl_allocate_image(UmlVirgl *gl, AHardwareBuffer **buffer,
                                              uint32_t width, uint32_t height);
 
+static void uml_virgl_check_release(UmlScanoutImage *image);
+
+/* The destination is bound on entry. Private storage and retry imports
+ * also use this path, so never change the guest texture's sampler state. */
+static bool uml_virgl_copy_pixels(UmlScanoutImage *image, bool private_storage)
+{
+    GLint read;
+    GLuint fbo = 0;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+    glGenFramebuffers(1, &fbo);
+    if (!fbo) return false;
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                           image->buffer ? image->sibling : image->texture, 0);
+    bool ok = glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE &&
+              glGetError() == GL_NO_ERROR;
+    if (ok) {
+        if (private_storage)
+            glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, 0, 0, image->width, image->height, 0);
+        else
+            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, image->width, image->height);
+        ok = glGetError() == GL_NO_ERROR;
+    }
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, read);
+    glDeleteFramebuffers(1, &fbo);
+    return ok;
+}
+
+static void uml_virgl_bind_sibling(EGLImageKHR native, GLuint sibling)
+{
+    glBindTexture(GL_TEXTURE_2D, sibling);
+    glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, native);
+    /* CopyImageSubData requires complete textures. Siblings have one level. */
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+}
+
 /* SurfaceFlinger may hold the front buffer until we submit its replacement.
  * Keep the VirGL texture name and copy undamaged pixels from the old sibling.
  * Only reuse orphaned desktop buffers after their release fence signalled. */
@@ -126,11 +165,16 @@ static bool uml_virgl_rotate_image(UmlScanoutImage *image)
     if (native == EGL_NO_IMAGE_KHR) goto fail;
     glGenTextures(1, &sibling);
     if (!sibling || glGetError() != GL_NO_ERROR) goto fail;
-    glBindTexture(GL_TEXTURE_2D, sibling);
-    glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, native);
+    uml_virgl_bind_sibling(native, sibling);
     if (glGetError() != GL_NO_ERROR) goto fail;
-    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, image->width, image->height);
-    if (glGetError() != GL_NO_ERROR) goto fail;
+    bool copied = false;
+    if (gl->copy_image && image->buffer) {
+        glCopyImageSubData(image->sibling, GL_TEXTURE_2D, 0, 0, 0, 0,
+                           sibling, GL_TEXTURE_2D, 0, 0, 0, 0, image->width, image->height, 1);
+        copied = glGetError() == GL_NO_ERROR;
+        if (!copied) gl->copy_image = false;
+    }
+    if (!copied && !uml_virgl_copy_pixels(image, false)) goto fail;
 
     /* Only replace the original storage once the complete copy is ready. */
     glBindTexture(GL_TEXTURE_2D, image->texture);
@@ -168,31 +212,19 @@ static bool uml_virgl_before_write(void *opaque, bool retire)
         image->retry_after = now + G_USEC_PER_SEC;
         while (index < ARRAY_SIZE(gl->images) && gl->images[index]) index++;
         if (index == ARRAY_SIZE(gl->images)) return true;
-    } else if (!image->published && !retire) {
-        return true;
+    } else if (!retire) {
+        if (image->published) uml_virgl_check_release(image);
+        if (!image->published) return true;
     }
-
-    GLint read, texture;
-    GLuint fbo = 0;
-    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+    GLint texture;
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
-    glGenFramebuffers(1, &fbo);
-    if (!fbo) return retry;
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
-    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                           GL_TEXTURE_2D, retry ? image->texture : image->sibling, 0);
-    glBindTexture(GL_TEXTURE_2D, image->texture);
-    bool ok = glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE &&
-              glGetError() == GL_NO_ERROR;
+    bool ok = glGetError() == GL_NO_ERROR;
     bool imported = ok && !retire && uml_virgl_rotate_image(image);
     if (ok && !imported && !retry) {
         glBindTexture(GL_TEXTURE_2D, image->texture);
-        glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, 0, 0, image->width, image->height, 0);
-        ok = glGetError() == GL_NO_ERROR;
+        ok = uml_virgl_copy_pixels(image, true);
     }
     glBindTexture(GL_TEXTURE_2D, texture);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, read);
-    glDeleteFramebuffers(1, &fbo);
     if (retry) {
         /* Failed retries leave the private texture writable. The resource
          * still owns its original VirGL name and destruction callback. */
@@ -252,12 +284,16 @@ static void uml_virgl_slot_available(UmlHardwareSlot *slot, bool released)
     uml_fb_schedule(slot->fb);
 }
 
+static void uml_virgl_finish_release(UmlHardwareSlot *slot, bool released)
+{
+    close(slot->release_fd);
+    slot->release_watch = 0;
+    uml_virgl_slot_available(slot, released);
+}
+
 static gboolean uml_virgl_buffer_released(gint fd, GIOCondition condition, gpointer opaque)
 {
-    UmlHardwareSlot *slot = opaque;
-    close(fd);
-    slot->release_watch = 0;
-    uml_virgl_slot_available(slot, condition == G_IO_IN);
+    uml_virgl_finish_release(opaque, condition == G_IO_IN);
     return G_SOURCE_REMOVE;
 }
 
@@ -279,6 +315,54 @@ static void uml_virgl_release_buffer(UmlFramebuffer *fb, uint32_t generation,
         }
     }
     if (fence >= 0) close(fence);
+}
+
+/* Queue the dependency in the context about to write. The normal context
+ * switch fences order later writers and the next scanout acquire fence.
+ * EGL owns the duplicate. Keep the original watch intact on failure. */
+static bool uml_virgl_wait_release(UmlVirgl *gl, int fd)
+{
+    if (!gl->wait_release) return false;
+    int copy = dup(fd);
+    if (copy < 0) return false;
+    EGLint attrs[] = { EGL_SYNC_NATIVE_FENCE_FD_ANDROID, copy, EGL_NONE };
+    EGLSyncKHR sync = eglCreateSyncKHR(gl->display, EGL_SYNC_NATIVE_FENCE_ANDROID, attrs);
+    if (sync == EGL_NO_SYNC_KHR) return false;
+    bool queued = eglWaitSyncKHR(gl->display, sync, 0) == EGL_TRUE;
+    eglDestroySyncKHR(gl->display, sync);
+    return queued;
+}
+
+/* A batch of guest commands can run before GLib dispatches the release
+ * socket or fence. Consume only complete release packets at the head of
+ * the desktop queue. ACKs and fallback requests must stay on the main loop. */
+static void uml_virgl_check_release(UmlScanoutImage *image)
+{
+    UmlHardwarePool *pool = &image->gl->desktop;
+    for (unsigned i = 0; i < ARRAY_SIZE(pool->slots); i++) {
+        UmlHardwareSlot *slot = &pool->slots[i];
+        if (!slot->busy || slot->buffer != image->buffer) continue;
+        UmlFramebuffer *fb = slot->fb;
+        for (unsigned n = 0; !slot->release_watch && n < ARRAY_SIZE(pool->slots); n++) {
+            uint32_t msg[3];
+            int fence;
+            if (recv(fb->client, msg, sizeof(msg), MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT) !=
+                    sizeof(msg) || be32_to_cpu(msg[0]) != UML_DISPLAY_RELEASE) break;
+            if (uml_display_receive(fb->client, msg, sizeof(msg), &fence) != sizeof(msg)) break;
+            uml_virgl_release_buffer(fb, be32_to_cpu(msg[1]), be32_to_cpu(msg[2]), fence);
+            if (!image->published) return;
+        }
+        if (slot->release_watch) {
+            struct pollfd ready = { .fd = slot->release_fd, .events = POLLIN };
+            int status = poll(&ready, 1, 0);
+            if ((status == 1 && ready.revents == POLLIN) ||
+                (status == 0 && uml_virgl_wait_release(image->gl, ready.fd))) {
+                g_source_remove(slot->release_watch);
+                uml_virgl_finish_release(slot, true);
+            }
+        }
+        return;
+    }
 }
 
 static EGLImageKHR uml_virgl_allocate_image(UmlVirgl *gl, AHardwareBuffer **buffer,
@@ -331,8 +415,7 @@ static bool uml_virgl_import_scanout(UmlVirgl *gl, struct virgl_renderer_resourc
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
     glGenTextures(1, &sibling);
-    glBindTexture(GL_TEXTURE_2D, sibling);
-    glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, native);
+    uml_virgl_bind_sibling(native, sibling);
     glGenFramebuffers(1, &fbo);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
     glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, sibling, 0);
@@ -768,6 +851,8 @@ static bool uml_virgl_init(VuGpu *gpu)
             epoxy_has_egl_extension(gl->display, "EGL_KHR_image_base") &&
             epoxy_has_egl_extension(gl->display, "EGL_ANDROID_native_fence_sync") &&
             epoxy_has_gl_extension("GL_OES_EGL_image");
+        gl->copy_image = epoxy_gl_version() >= 32;
+        gl->wait_release = epoxy_has_egl_extension(gl->display, "EGL_KHR_wait_sync");
         gl->desktop.generation = 1;
         for (unsigned i = 0; i < ARRAY_SIZE(gl->windows); i++) {
             gl->windows[i].generation = 1;
