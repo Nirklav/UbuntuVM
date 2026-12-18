@@ -6,6 +6,8 @@ An Android foreground service manages UML. On a disk built with virtio-gpu suppo
 
 Guest integration 6 loads `input-only.so` in `ubuntuvm-input.service` to suppress TigerVNC's XDamage subscription. Without it, TigerVNC 1.16 reads changed screen regions even when the RFB client only needs input and clipboard events. Keep this library scoped to that service. When updating TigerVNC, check that dragging on the GNOME desktop no longer generates repeated full-screen `TRANSFER_FROM_HOST_3D` commands from Xorg. Initial capture when the screen size changes can still trigger readback.
 
+Guest integration 7 loads `dri3-ring.so` in `org.gnome.Shell@x11.service` through a systemd user drop-in. It holds the `PresentIdleNotify` for the previous flipped pixmap until a third pixmap is presented, turning Mesa's DRI3 back-buffer selection from `A -> B -> A` into a three-buffer `A -> B -> C -> A` ring so Android SurfaceFlinger can release frames without extra preservation copies or `glClientWaitSync` stalls. Keep this library scoped to `org.gnome.Shell@x11.service`.
+
 ## Build
 
 - Android SDK Platform 36.1, Build Tools 36.0.0, and JDK 17 or later.

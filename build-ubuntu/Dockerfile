@@ -10,7 +10,7 @@ FROM ubuntu:24.04 AS window-stream
 RUN apt-get update \
     && apt-get install -y --no-install-recommends gcc libc6-dev libdrm-dev libx11-dev \
         libxcomposite-dev libxdamage-dev libxext-dev libxrender-dev libxtst-dev libxcb-dri3-dev
-COPY build-window-stream.sh window-stream.c input-only.c /build/
+COPY build-window-stream.sh window-stream.c input-only.c dri3-ring.c /build/
 RUN sh /build/build-window-stream.sh /window-stream
 
 FROM ubuntu:24.04 AS guest
@@ -48,6 +48,7 @@ RUN apt-get update \
 COPY --from=media /out/ /
 COPY --from=window-stream /window-stream /usr/local/libexec/ubuntuvm/window-stream
 COPY --from=window-stream /input-only.so /usr/local/libexec/ubuntuvm/input-only.so
+COPY --from=window-stream /dri3-ring.so /usr/local/libexec/ubuntuvm/dri3-ring.so
 RUN if ! id ubuntu >/dev/null 2>&1; then useradd --uid 1000 --create-home ubuntu; fi \
     && usermod --shell /bin/bash --password '*' --append --groups render ubuntu \
     && printf 'ubuntu ALL=(ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/ubuntuvm \
@@ -58,6 +59,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends cpio
 COPY --from=guest /bootstrap/usr/bin/busybox /build/busybox
 COPY --from=guest /usr/local/libexec/ubuntuvm/window-stream /input/usr/local/libexec/ubuntuvm/window-stream
 COPY --from=guest /usr/local/libexec/ubuntuvm/input-only.so /input/usr/local/libexec/ubuntuvm/input-only.so
+COPY --from=guest /usr/local/libexec/ubuntuvm/dri3-ring.so /input/usr/local/libexec/ubuntuvm/dri3-ring.so
 COPY --from=guest /usr/lib/ubuntuvm-ffmpeg /input/usr/lib/ubuntuvm-ffmpeg
 COPY --from=guest /usr/share/doc/ubuntuvm-ffmpeg /input/usr/share/doc/ubuntuvm-ffmpeg
 COPY --from=guest /integration-deps /dependencies

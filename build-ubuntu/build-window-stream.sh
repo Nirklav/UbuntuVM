@@ -9,3 +9,5 @@ mkdir -p "$(dirname -- "$output")"
     -lXcomposite -lXdamage -lXext -lXrender -lXtst -lX11 -lxcb-dri3 -lxcb -o "$output"
 "${CC:-cc}" -std=gnu17 -O2 -Wall -Wextra -Werror -fPIC -shared "$source/input-only.c" \
     -o "$(dirname -- "$output")/input-only.so"
+"${CC:-cc}" -std=gnu17 -O2 -Wall -Wextra -Werror -fPIC -shared "$source/dri3-ring.c" \
+    -ldl -pthread -o "$(dirname -- "$output")/dri3-ring.so"
