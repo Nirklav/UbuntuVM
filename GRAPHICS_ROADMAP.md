@@ -36,14 +36,33 @@ In 99% of two-period frames (16.67 ms instead of 8.33 ms at 120 Hz), Mutter star
 
 ---
 
-## 2. `VirGL submit` Tail (p95 = 3.10 ms) & Remaining Preservation Copies
+## 2. `VirGL submit` Tail (p95 = 3.10 ms) & 4-Buffer Ring Investigation (Evaluated — Rejected on X11)
 
 **Problem:**
-Even with three-buffer rotation, `VirGL submit` spikes from 0.13 ms (p50) to 3.10 ms (p95), `GL wait` p95 is 5.81 ms, and 251 GPU preservation copies remain across 4,310 submissions.
+Even with three-buffer rotation (`A -> B -> C -> A`), `VirGL submit` spikes from 0.13 ms (p50) to 3.10 ms (p95), `GL wait` p95 is 5.81 ms, and 251 GPU preservation copies remain across 4,310 submissions.
 
-**Directions:**
-- Test a 4-buffer ring (`A -> B -> C -> D -> A`, holding up to 2 `PresentIdleNotify` events; Mesa supports `LOADER_DRI3_MAX_BACK = 4`) at the cost of +1 scanout buffer (~8.8 MiB at 1920 × 1200).
-- Profile the top 5% slowest `VirGL submit` calls in `libuml-graphics.so` to separate preservation copies, GLib main-loop contention, and context switches.
+**Profiling findings (18 Dec 2026, `build/adb-diagnostics/dri-virgl*.log`, 8,278 GNOME draw submits):**
+- **Without scanout rotation (`NO PR`, 7,183 submits):** `VirGL submit` is **0.129 ms (p50) / 0.227 ms (p95)** — the entire `VirGL submit` p95 tail is caused by `uml_virgl_rotate_image` (`AHardwareBuffer_allocate` + `glCopyImageSubData`), which takes **3.121 ms (p50) / 5.155 ms (p95)** (up to 8.37 ms).
+- **Clean idle buffer (`NO PR + clean`, 3,916 submits):** `GL wait` is **2.437 / 3.209 ms** (p50 / p95).
+- **Published buffer with pending release (`NO PR + PW`, 3,267 submits):** `eglWaitSyncKHR` raises `GL wait` to **4.149 / 7.946 ms** (p50 / p95).
+
+**4-Buffer Ring Experiment (`SM-F971B`, 1920 × 1200 @ 120 Hz, 4 × 4 s desktop selection drags):**
+- Host was expanded to `UML_DISPLAY_BUFFER_COUNT = 4` (`libuml-graphics.so` + `libuml-framebuffer.so`).
+- In Mesa 25.2.8 (`src/gallium/frontends/dri/loader_dri3_helper.c`, `dri3_update_max_num_back()`), `max_num_back = 4` is **only** enabled when `draw->swap_interval == 0` (`vblank_mode=0`); with `swap_interval = 1`, Mesa caps `max_num_back = 3`.
+- Tested an extended `dri3-ring` (holding 2 `PresentIdleNotify` events + `vblank_mode=0` + stripping `XCB_PRESENT_OPTION_ASYNC`) across four `target_msc` pacing variants:
+
+| Variant | Direct submits | Rotations (`rot`) | Allocs (`alloc`) | Published writes (`pw`) | Guest `setBuffer` (FPS) | `double_in_vsync` | Displayed FPS | `p50 / p95 / p99 dt` (ms) | `n_gt18ms` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: |
+| **Baseline A** (3-buf, `swap_interval=1`) | 1,400 | 247 (17.6%) | 247 (17.6%) | 395 (28.2%) | 1,341 (89.4) | 186 (13.9%) | **76.95** | 16.67 / 16.67 / 25.00 | 30 |
+| **4-buf `v2`** (`vblank_mode=0`, no `target_msc` shift) | 1,200 | **0 (0.0%)** | **0 (0.0%)** | **67 (5.6%)** | 1,414 (94.3) | 300 (21.2%) | 74.22 | 16.67 / 16.67 / 25.00 | 37 |
+| **4-buf `v4`** (`vblank_mode=0`, `target_msc += 1`) | 1,400 | **0 (0.0%)** | **0 (0.0%)** | **72 (5.1%)** | **1,449 (96.6)** | 301 (20.8%) | 76.49 | 16.67 / 16.67 / 25.00 | **18** |
+| **4-buf `v3`** (`vblank_mode=0`, `target_msc += inflight`) | 800 | **0 (0.0%)** | **0 (0.0%)** | **4 (0.5%)** | 918 (61.2) | **14 (1.5%)** | 60.24 | 16.67 / 33.33 / 33.33 | 262 |
+| **4-buf `v5`** (`vblank_mode=0`, monotonic `target_msc`) | 400 | **0 (0.0%)** | **0 (0.0%)** | **1 (0.3%)** | 480 (64.0) | **15 (3.1%)** | 57.97 | 16.67 / 33.33 / 33.33 | 144 |
+
+**Conclusion:**
+- The 4-buffer ring completely eliminated scanout preservation copies (`247 -> 0`), dynamic `AHardwareBuffer_allocate` calls (`247 -> 0`), and cut `n_gt18ms` frames by 40%, lifting guest frame production from **89.4 -> 96.6 FPS (+8.1%)**.
+- However, on X11/GLX + Mesa 25.2.8, enabling 4 buffers requires `vblank_mode=0` (`swap_interval = 0`), which breaks Mesa's native `target_msc` pacing: without shifting `target_msc`, pairs of frames coalesce in the same Android VSYNC (`double_in_vsync: 186 -> 301`, negating the +8.1% throughput gain so displayed FPS stays at **76.49 vs 76.95 FPS**); with monotonic `target_msc` shifting, Mutter X11 stalls waiting on `PresentCompleteNotify` and drops to **58–60 FPS**.
+- **Decision:** Keep the production 3-buffer ring (`dri3-ring.so` v7, `UML_DISPLAY_BUFFER_COUNT = 3`). Breaking past the ~77–85 FPS X11/Mutter ceiling toward 100–120 FPS requires moving off Xorg/DRI3/Present to **GNOME on Wayland (Item 5)** (or patching Mesa to allow `max_num_back = 4` at `swap_interval = 1`, which would not survive `apt upgrade`).
 
 ---
 
