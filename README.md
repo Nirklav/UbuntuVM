@@ -81,6 +81,8 @@ With a mouse or trackpad, the pointer uses Ubuntu's cursor shape over the deskto
 
 In **Display profile**, set the Ubuntu resolution and interface scale offered by GNOME. UbuntuVM saves the settings for the current screen and restores them when you return to it. The cover screen, unfolded screen, and DeX or external display each have a profile. Choose **Guest default** to clear a saved profile.
 
+At 1920 × 1200 the UML virtual monitor offers 60, 90 and 120 Hz. When switching to this resolution, the guest normally picks 120 Hz. You can change the refresh rate in Ubuntu **Settings → Displays**. The Android profile saves only resolution and scale.
+
 The touchscreen works as a touchpad by default. Swipe with one finger to move the pointer relative to its current position. Tap to left-click, double-tap to double-click, or tap with two fingers to right-click. Swipe vertically with two fingers to scroll. To select text or drag an item, tap once, then touch again and move your finger while holding it down. Choose **Use direct touch** in the controls to click and drag at the point you touch.
 
 The keyboard button at the bottom right toggles the Android keyboard. Choose **Show extra keys** in the controls for **Esc**, **Tab**, **Ctrl**, and **Alt**. Tap **Ctrl** or **Alt** again to release it. The input settings also apply in separate Ubuntu app windows.

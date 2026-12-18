@@ -42,7 +42,7 @@ diff --git a/include/hw/display/edid.h b/include/hw/display/edid.h
 diff --git a/hw/display/edid-generate.c b/hw/display/edid-generate.c
 --- a/hw/display/edid-generate.c
 +++ b/hw/display/edid-generate.c
-@@ -526,6 +526,17 @@ void qemu_edid_generate(uint8_t *edid, size_t size,
+@@ -526,6 +526,28 @@ void qemu_edid_generate(uint8_t *edid, size_t size,
          desc = edid_desc_next(edid, dta, desc);
      }
  
@@ -53,6 +53,17 @@ diff --git a/hw/display/edid-generate.c b/hw/display/edid-generate.c
 +        if (fallback.clock < 65536) {
 +            edid_desc_timing(desc, &fallback, info->fallback_x, info->fallback_y,
 +                             width_mm, height_mm);
++            desc = edid_desc_next(edid, dta, desc);
++        }
++    }
++
++    /* Additional timings for the UML desktop. Keep the preferred mode and
++     * the existing 60 Hz standard timings available to the guest. */
++    if (info->fallback_x && info->fallback_y) {
++        for (unsigned hz = 90; desc && hz <= 120; hz += 30) {
++            Timings desktop;
++            generate_timings(&desktop, hz * 1000, 1920, 1200);
++            edid_desc_timing(desc, &desktop, 1920, 1200, width_mm, height_mm);
 +            desc = edid_desc_next(edid, dta, desc);
 +        }
 +    }
