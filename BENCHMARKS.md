@@ -115,6 +115,29 @@ On the SM-F971B a diagnostic 128 × 128 EGLImage test cleared replacement storag
 
 At 1920 × 1200, three five-second GNOME selection drags produced 1,163 direct submissions, 654 writes to still-published images and 181 preservation copies. Calendar and overview interactions produced 132 direct submissions, 95 such writes and five copies. Every first write to a still-published image was a draw. **The clear optimization saved zero copies in these workloads.** The diagnostic logs are in `build/adb-diagnostics/overwrite-{boot,drag,shell}.log`.
 
+#### A spare EGLImage for GNOME
+
+On the SM-F971B at 1920 × 1200 and 120 Hz, GNOME used three scanout resources. The VirGL trace showed **A → B → A** reuse 775 times in 1,374 control submissions. Of 924 writes to still-published resources, 820 followed just one intervening submission within the same burst. All 924 came from the GNOME draw context. These observations describe the effective Mutter/Xorg swapchain at the VirGL boundary. They do not identify which guest component selected the next pixmap.
+
+The experimental mode reserves one writable EGLImage outside the three Android presentation slots. It takes a released orphan before slot eviction or refills after sending a frame. A new RGBX buffer at this resolution costs about 8.8 MiB before alignment. When the previous release is pending and the spare is ready, an ordinary draw preserves pixels with a GPU copy. Already released images stay in place.
+
+Two diagnostic runs each used twelve four-second selection drags in order ABC CBA BCA ACB. A used normal waits, B rotated on demand and C used a spare. The first implementation refilled only after sending. It issued 469 allocation requests over 709 rotations and averaged 76.19 FPS against 81.64 FPS for A. The following run also recovered released buffers before eviction. Counts and fence timings cover the whole capture. Perfetto FPS excludes the first 250 ms of each gesture.
+
+| Metric | A · Normal | B · On demand | C · Spare |
+| --- | ---: | ---: | ---: |
+| Direct submissions | 1,374 | 1,359 | 1,335 |
+| Rotations | 323 | 758 | 671 |
+| New buffer requests | 274 | 442 | 172 |
+| GNOME GL waits over 8.33 ms | 60 | 0 | 0 |
+| GL wait p95, ms | 8.25 | 2.94 | 2.92 |
+| VirGL submit p50, ms | 0.14 | 1.71 | 1.33 |
+| Submit start to callback p50 / p95, ms | 6.58 / 9.46 | 4.90 / 8.30 | 4.69 / 7.31 |
+| Mean displayed FPS | 82.76 | 81.66 | 75.41 |
+
+The spare was ready for **667 of 671 rotations**. Each miss followed another rotation before the next frame was sent. All 4,068 submissions used direct output. Both rotation modes eliminated long GL waits in this sample. The spare reduced allocation requests, but displayed FPS fell in both runs. The measurements cover fence completion and presentation rate. They do not establish a touch latency improvement.
+
+The spare defaults to off. Run `adb shell setprop debug.uvm.scanout_spare 1` before starting the VM to enable it. Set the value to `0` and restart the VM to return to normal handling. The diagnostic builds switched modes during capture. Local logs and Perfetto traces use the names `build/adb-diagnostics/spares.*` and `build/adb-diagnostics/rescued.*`.
+
 ## Firefox playback
 
 On the Galaxy SM-F971B with four guest vCPUs, software decoding dropped fewer frames in Firefox than the MediaCodec bridge on the same H.264 1080p60 clip. The two 24-second trials per mode ran in software, MediaCodec, MediaCodec, software order with muted audio. Android reported `c2.qti.avc.decoder` for both MediaCodec trials. [Big Buck Bunny test clip](https://github.com/chthomos/video-media-samples/blob/master/big-buck-bunny-1080p-60fps-30sec.mp4)

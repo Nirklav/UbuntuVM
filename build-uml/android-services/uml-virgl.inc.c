@@ -7,6 +7,7 @@
 #ifdef __ANDROID__
 #include <android/hardware_buffer.h>
 #include <poll.h>
+#include <sys/system_properties.h>
 
 #if VIRGL_ANDROID_SCANOUT != 2
 #error Rebuild virglrenderer with the matching virgl-scanout.patch
@@ -21,6 +22,12 @@ typedef struct UmlScanoutImage {
     bool retry_import;
     gint64 retry_after;
 } UmlScanoutImage;
+
+typedef struct UmlSpareImage {
+    AHardwareBuffer *buffer;
+    EGLImageKHR native;
+    uint32_t width, height;
+} UmlSpareImage;
 
 typedef struct UmlHardwareSlot {
     UmlFramebuffer *fb;
@@ -59,6 +66,9 @@ typedef struct UmlVirgl {
 #ifdef __ANDROID__
     EGLClientBuffer (*get_native_client_buffer)(const AHardwareBuffer *);
     UmlHardwarePool desktop;
+    bool spare_enabled;
+    UmlSpareImage spare;
+    gint64 spare_retry_after;
     /* Xorg creates the next mode's swapchain before releasing the old one.
      * The display protocol still limits outstanding frames to one swapchain. */
     UmlScanoutImage *images[2 * UML_DISPLAY_BUFFER_COUNT];
@@ -142,6 +152,58 @@ static void uml_virgl_bind_sibling(EGLImageKHR native, GLuint sibling)
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
 }
 
+static void uml_virgl_drop_spare(UmlVirgl *gl)
+{
+    if (gl->spare.buffer) {
+        eglDestroyImageKHR(gl->display, gl->spare.native);
+        AHardwareBuffer_release(gl->spare.buffer);
+        gl->spare = (UmlSpareImage) { 0 };
+    }
+    gl->spare_retry_after = 0;
+}
+
+/* Take a released orphan out of circulation even if the desktop slot
+ * still caches its handle. The spare owns an independent reference. */
+static UmlSpareImage uml_virgl_reserve(UmlVirgl *gl, uint32_t width, uint32_t height)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(gl->desktop.slots); i++) {
+        UmlHardwareSlot *slot = &gl->desktop.slots[i];
+        if (!slot->recyclable || slot->fb->width != width ||
+            slot->fb->height != height) continue;
+        EGLClientBuffer client = gl->get_native_client_buffer(slot->buffer);
+        if (!client) continue;
+        EGLImageKHR native = eglCreateImageKHR(gl->display, EGL_NO_CONTEXT,
+                                              EGL_NATIVE_BUFFER_ANDROID, client, NULL);
+        if (native == EGL_NO_IMAGE_KHR) continue;
+        AHardwareBuffer_acquire(slot->buffer);
+        slot->recyclable = false;
+        return (UmlSpareImage) { slot->buffer, native, width, height };
+    }
+    AHardwareBuffer *buffer = NULL;
+    EGLImageKHR native = uml_virgl_allocate_image(gl, &buffer, width, height);
+    if (native == EGL_NO_IMAGE_KHR) {
+        if (buffer) AHardwareBuffer_release(buffer);
+        return (UmlSpareImage) { 0 };
+    }
+    return (UmlSpareImage) { buffer, native, width, height };
+}
+
+static bool uml_virgl_has_spare(UmlScanoutImage *image)
+{
+    UmlSpareImage *spare = &image->gl->spare;
+    return spare->buffer && spare->width == image->width && spare->height == image->height;
+}
+
+static void uml_virgl_refill_spare(UmlScanoutImage *image)
+{
+    UmlVirgl *gl = image->gl;
+    if (!gl->spare_enabled) return;
+    if (uml_virgl_has_spare(image) || g_get_monotonic_time() < gl->spare_retry_after) return;
+    uml_virgl_drop_spare(gl);
+    gl->spare = uml_virgl_reserve(gl, image->width, image->height);
+    if (!gl->spare.buffer) gl->spare_retry_after = g_get_monotonic_time() + G_USEC_PER_SEC;
+}
+
 /* SurfaceFlinger may hold the front buffer until we submit its replacement.
  * Keep the VirGL texture name. Only a guaranteed full overwrite can skip
  * preserving the old sibling's pixels.
@@ -149,23 +211,15 @@ static void uml_virgl_bind_sibling(EGLImageKHR native, GLuint sibling)
 static bool uml_virgl_rotate_image(UmlScanoutImage *image, bool overwrite)
 {
     UmlVirgl *gl = image->gl;
-    AHardwareBuffer *buffer = NULL;
-    EGLImageKHR native = EGL_NO_IMAGE_KHR;
-    for (unsigned i = 0; i < ARRAY_SIZE(gl->desktop.slots); i++) {
-        UmlHardwareSlot *slot = &gl->desktop.slots[i];
-        if (!slot->recyclable || slot->fb->width != image->width ||
-            slot->fb->height != image->height) continue;
-        EGLClientBuffer client = gl->get_native_client_buffer(slot->buffer);
-        if (!client) continue;
-        native = eglCreateImageKHR(gl->display, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID,
-                                   client, NULL);
-        if (native == EGL_NO_IMAGE_KHR) continue;
-        buffer = slot->buffer;
-        AHardwareBuffer_acquire(buffer);
-        slot->recyclable = false;
-        break;
+    UmlSpareImage replacement;
+    if (uml_virgl_has_spare(image)) {
+        replacement = gl->spare;
+        gl->spare = (UmlSpareImage) { 0 };
+    } else {
+        replacement = uml_virgl_reserve(gl, image->width, image->height);
     }
-    if (!buffer) native = uml_virgl_allocate_image(gl, &buffer, image->width, image->height);
+    AHardwareBuffer *buffer = replacement.buffer;
+    EGLImageKHR native = replacement.native;
     GLuint sibling = 0;
     if (native == EGL_NO_IMAGE_KHR) goto fail;
     glGenTextures(1, &sibling);
@@ -218,8 +272,11 @@ static bool uml_virgl_before_write(void *opaque, bool retire, bool overwrite)
         while (index < ARRAY_SIZE(gl->images) && gl->images[index]) index++;
         if (index == ARRAY_SIZE(gl->images)) return true;
     } else if (!retire) {
-        /* A full clear can start in fresh storage without waiting for Android. */
-        if (image->published) uml_virgl_check_release(image, !overwrite);
+        /* Poll first. Queue a GPU wait only if rotation would need new
+         * storage and the old pixels must be preserved. */
+        if (image->published) {
+            uml_virgl_check_release(image, !overwrite && !uml_virgl_has_spare(image));
+        }
         if (!image->published) return true;
     }
     GLint texture;
@@ -263,6 +320,7 @@ static void uml_virgl_drop_buffers(UmlFramebuffer *fb)
     UmlHardwarePool *pool = uml_virgl_pool(fb);
 
     virgl_renderer_force_ctx_0();
+    if (pool == &gl->desktop) uml_virgl_drop_spare(gl);
     for (unsigned i = 0; i < ARRAY_SIZE(pool->slots); i++) {
         UmlHardwareSlot *slot = &pool->slots[i];
         if (slot->release_watch) {
@@ -553,6 +611,8 @@ static UmlBufferResult uml_virgl_send_buffer(UmlFramebuffer *fb, uint32_t frame[
     }
     UmlHardwareSlot *slot = &pool->slots[index];
     if (slot->buffer && (image ? slot->buffer != image->buffer : slot->direct)) {
+        /* Rescue a released orphan before replacing its cached handle. */
+        if (image && slot->recyclable) uml_virgl_refill_spare(image);
         glDeleteFramebuffers(1, &slot->fbo);
         glDeleteTextures(1, &slot->texture);
         AHardwareBuffer_release(slot->buffer);
@@ -591,6 +651,9 @@ static UmlBufferResult uml_virgl_send_buffer(UmlFramebuffer *fb, uint32_t frame[
     slot->sent_handle = slot->busy = true;
     if (image) {
         image->published = true;
+        /* Prepare one writable backing after handing off the frame. This
+         * does not increase the number of frames queued to Android. */
+        uml_virgl_refill_spare(image);
         if (!gl->logged_direct) {
             info_report("UML VirGL scanout: direct EGLImage (%ux%u)", fb->width, fb->height);
             gl->logged_direct = true;
@@ -792,6 +855,9 @@ static void uml_virgl_destroy(VuGpu *gpu)
         if (gl->poll) g_source_remove(gl->poll);
         virgl_renderer_force_ctx_0();
         glDeleteFramebuffers(1, &gl->read_fbo);
+#ifdef __ANDROID__
+        uml_virgl_drop_spare(gl);
+#endif
         virgl_renderer_cleanup(gpu);
         gpu->virgl_inited = gpu->virgl = false;
         QTAILQ_FOREACH_SAFE(cmd, &gpu->fenceq, next, next) {
@@ -859,6 +925,10 @@ static bool uml_virgl_init(VuGpu *gpu)
             epoxy_has_gl_extension("GL_OES_EGL_image");
         gl->copy_image = epoxy_gl_version() >= 32;
         gl->wait_release = epoxy_has_egl_extension(gl->display, "EGL_KHR_wait_sync");
+        /* Lower fence latency can cost displayed FPS on triple-buffered GNOME. */
+        char spare[PROP_VALUE_MAX] = { 0 };
+        __system_property_get("debug.uvm.scanout_spare", spare);
+        gl->spare_enabled = strcmp(spare, "1") == 0;
         gl->desktop.generation = 1;
         for (unsigned i = 0; i < ARRAY_SIZE(gl->windows); i++) {
             gl->windows[i].generation = 1;
