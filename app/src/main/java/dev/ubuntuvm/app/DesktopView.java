@@ -68,6 +68,7 @@ final class DesktopView extends FrameLayout implements InputManager.InputDeviceL
         fallbackCursorPaint.setStrokeWidth(1.5f * density);
         fallbackCursorPaint.setStrokeJoin(Paint.Join.ROUND);
         setFocusableInTouchMode(true);
+        setDefaultFocusHighlightEnabled(false);
         setContentDescription(context.getText(R.string.vm_desktop));
         setBackgroundColor(0xff100f11);
         sharedDisplay = new SharedFramebufferView(context);
