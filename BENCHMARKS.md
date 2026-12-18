@@ -72,6 +72,41 @@ Local files in `build/adb-diagnostics` include `probe-virgl.patch`, `probe-qemu.
 
 Local captures in `build/adb-diagnostics` include `uvm-hz*-drag.pftrace`, `profile-hz*-drag.log`, the guest probe `hz.py` and `hz-analysis.py`. The diagnostic install used a separate disk. The release build excludes these probes.
 
+#### Why glClientWaitSync sometimes spans a refresh
+
+On the SM-F971B at 1920 × 1200 and 120 Hz, **all 113 GNOME draw waits over 8.33 ms in the control series involved an unsignaled Android release fence**. When Android still owns a published buffer, [the scanout code](build-uml/android-services/uml-virgl.inc.c#L323-L365) can queue `eglWaitSyncKHR` before writing to it again. The CPU can continue submitting commands. The GPU must wait for the buffer, so the later GL fence also completes late.
+
+The diagnostic installation recorded GL worker wall time and thread CPU time. It duplicated the incoming Android release FD to read the kernel signal timestamp via `SYNC_IOC_FILE_INFO`. Twelve four-second selection drags used the order ABBA BAAB ABBA. A used normal release handling. B sent pending releases through the existing storage rotation and GPU preservation copy path. Both paths still honored ownership. This series omitted GL timer queries and extra producer fences. Fence statistics cover draw submissions in the first four seconds of each burst after excluding the first 250 ms. Perfetto FPS uses Android input windows with the same warmup exclusion.
+
+| Metric | Normal | Rotate on pending release |
+| --- | ---: | ---: |
+| GNOME draw waits | 1,776 | 1,942 |
+| Waits over 8.33 ms | 113 | 0 |
+| GL wait p50 / p95, ms | 2.67 / 8.79 | 2.51 / 2.95 |
+| VirGL submit p50 / p95, ms | 0.15 / 3.45 | 1.78 / 3.23 |
+| Submit start to callback p50 / p95, ms | 5.97 / 9.75 | 5.04 / 7.32 |
+| Rotation attempts | 319 | 1,082 |
+| Mean displayed FPS | 77.58 | 79.77 |
+
+For the 113 long waits the median time from wait entry to Android release was 6.06 ms. Release to wait return took another 3.10 ms. The worker consumed 0.028 ms of CPU time. Long waits clustered in two gestures (108 of 113). Each mode won three of the six adjacent FPS comparisons. One rotation gesture had a 141.67 ms display gap. The tail improvement in fence time is clearer than the change in displayed FPS.
+
+**Separating execution, driver and wakeup time.** Separate forward and reverse runs combined GPU queries, a native fence immediately before the GL fence, release FD timestamps and Perfetto scheduler events. In the normal path all 58 waits over 8.33 ms involved a pending release. There were none in 1,223 draws with rotation. The subset with absolute GPU timestamps contained 11 long waits. Medians for that subset follow.
+
+| Interval | ms |
+| --- | ---: |
+| Before GL fence creation to Android release | 5.718 |
+| Android release to first GPU timestamp | 0.445 |
+| First to last GPU timestamp around command decode | 2.834 |
+| Last GPU timestamp to native fence signal | 0.194 |
+| Native fence signal to end of GL wait | 0.027 |
+| Time runnable but off CPU during the wait | 0.013 |
+
+The last row overlaps other intervals. The native fence is a nearby marker, distinct from the GL sync object. The two intervals adjacent to GPU execution include queueing, synchronization and driver work. They cannot isolate proprietary driver internals. The GPU clock offset was bounded by bracketing GL timestamp reads with monotonic samples, using the midpoint of the intersection in each trace (width 0.23–0.27 ms). Individual cross-clock estimates therefore have about ±0.14 ms calibration uncertainty. Medians are independent.
+
+The inner `GL_TIME_ELAPSED_EXT` query reported 1.79 ms for those commands. The wider GPU timestamp pair includes additional work around that query. Neither measures exclusively active shader time. Timestamp reads and extra fences affected timing, so the table above is for attribution only. With both GPU probes disabled in three initial runs, Perfetto measured runnable time of 0.012 ms p50 and 0.063 ms p95 across 1,004 GNOME draws. Wakeup scheduling contributed little to the long waits.
+
+Local diagnostic files under `build/adb-diagnostics` include `gpuA` through `gpuE` logs and traces, `gpu-pairs.*`, `gpu-analysis.py`, `gpu2-analysis.py`, `gpu-pairs.py`, `gpu.cfg` and the two sets of GPU probe patches. The production renderer is unchanged. A follow-up could select rotation only when the expected wait exceeds the copy cost.
+
 ## Firefox playback
 
 On the Galaxy SM-F971B with four guest vCPUs, software decoding dropped fewer frames in Firefox than the MediaCodec bridge on the same H.264 1080p60 clip. The two 24-second trials per mode ran in software, MediaCodec, MediaCodec, software order with muted audio. Android reported `c2.qti.avc.decoder` for both MediaCodec trials. [Big Buck Bunny test clip](https://github.com/chthomos/video-media-samples/blob/master/big-buck-bunny-1080p-60fps-30sec.mp4)
