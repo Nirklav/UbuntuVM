@@ -15,7 +15,7 @@ mkdir -p "$package/DEBIAN" "$output"
 cp -a "$source/files/." "$package/"
 find "$package" -type d -exec chmod 0755 {} +
 find "$package" -type f -exec chmod 0644 {} +
-chmod 0755 "$package/usr/local/libexec/ubuntuvm/"*.sh "$package/usr/local/bin/firefox"
+chmod 0755 "$package/usr/local/libexec/ubuntuvm/"*.sh "$package/usr/local/libexec/ubuntuvm/"*.py "$package/usr/local/bin/firefox"
 for path in usr/lib/ubuntuvm-ffmpeg usr/share/doc/ubuntuvm-ffmpeg \
     usr/local/libexec/ubuntuvm/window-stream usr/local/libexec/ubuntuvm/input-only.so \
     usr/local/libexec/ubuntuvm/dri3-ring.so; do

@@ -119,6 +119,9 @@ case "$DPKG_MAINTSCRIPT_NAME:$1" in
         if getent group render >/dev/null; then
             usermod --append --groups render ubuntu
         fi
+        if getent group input >/dev/null; then
+            usermod --append --groups input ubuntu
+        fi
         for unit in $enabled_units; do
             if [ -f "$staging/$unit.enable" ]; then
                 if ! path_exists "$local_units/$unit"; then

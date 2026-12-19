@@ -86,10 +86,26 @@ The MediaCodec bridge currently drops more frames than software decoding (1188�
 
 ---
 
-## 5. GNOME on Wayland (Long-Term)
+## 5. GNOME on Wayland (Implemented — Guest Integration 10)
 
 **Problem:**
-The current desktop path goes through Xorg (`Mutter -> Xorg modesetting/DRI3/Present -> virtio-gpu KMS -> UML -> uml-graphics -> SurfaceFlinger`), adding an extra hop and limiting fractional scaling.
+The previous desktop path went through Xorg (`Mutter -> Xorg modesetting/DRI3/Present -> virtio-gpu KMS -> UML -> uml-graphics -> SurfaceFlinger`), adding an extra hop, hitting Mutter X11's `SYNC_DELAY_FALLBACK_FRACTION = 0.875` ceiling (~60–84 FPS), and limiting fractional scaling.
 
-**Directions:**
-- Run Mutter directly on `virtio-gpu` KMS under Wayland, replacing `x0tigervncserver` with a Wayland-compatible input/clipboard bridge (`virtio-input` / `uinput` + clipboard portal).
+**Implemented (19 Dec 2026):**
+- **UML kernel (`build-uml/desktop.config`):** enabled `CONFIG_INPUT_EVDEV=y`, `CONFIG_INPUT_MISC=y`, `CONFIG_INPUT_UINPUT=y` so the guest exposes `/dev/uinput` and `/dev/input/event*`.
+- **Wayland input & clipboard bridge (`build-ubuntu/files/usr/local/libexec/ubuntuvm/wayland-input.py`):**
+  - Speaks RFB 3.8 (`UbuntuVM-virtio-gpu-input`) on `/run/ubuntuvm-display/rfb` with zero Android protocol changes.
+  - Injects absolute pointer (`ABS_X`/`ABS_Y` 0..65535), mouse buttons, and wheel events directly into `/dev/uinput` (tracking live pixel resolution via `org.gnome.Mutter.DisplayConfig` `MonitorsChanged`).
+  - Injects keyboard keysyms (including full Unicode / Cyrillic from Android IME) via `org.gnome.Mutter.RemoteDesktop.Session.NotifyKeyboardKeysym` and synchronizes bidirectional Extended Clipboard via `EnableClipboard` / `SetSelection` / `SelectionRead` / `SelectionWrite`.
+- **Guest integration v10 (`ubuntuvm-desktop.service`, `ubuntuvm-input.service`, `ubuntuvm-display.service`, `/etc/pam.d/ubuntuvm-desktop`, `desktop-pre.sh`, `desktop.sh`, `wait-desktop.sh`):**
+  - Launches GNOME 46 on Wayland directly on `virtio-gpu` KMS (`TTYPath=/dev/tty7`, `XDG_SESSION_TYPE=wayland`) when `ubuntuvm.display=virtio-gpu` is active, keeping `Xwayland` (`DISPLAY=:0`) on demand for legacy X11 apps.
+  - Preserves `Xtigervnc` X11 fallback (`ConditionKernelCommandLine=!ubuntuvm.display=virtio-gpu`) when running without `virtio-gpu`.
+
+**Measurements (`SM-F971B`, 1920 × 1200 @ 120 Hz, `Files` window drag, 4 × 4 s):**
+- **X11 baseline (DRI3 3-buffer ring + VSYNC sync):** **60.3 FPS**, `p50_dt = 16.67 ms`, `p95_dt = 25.00 ms`.
+- **GNOME 46 Wayland (`virtio-gpu` KMS + VSYNC sync + `uinput`):**
+  - Mean displayed FPS: **119.25 FPS** (peak **119.91 FPS**, **+97.8%**)
+  - `p50 / p95 / p99 dt`: **8.33 / 8.33 / 8.33 ms** (1,774 of 1,786 frames at single-period 120 Hz)
+  - Frames > 18 ms (`n_gt18ms`): **0** (worst interval `16.67 ms`)
+  - `double_in_vsync`: **1 / 1,791** (0.06%), `p50_sf = 7.50 ms`
+  - Note: desktop rubber-band selection via the `desktop-icons-ng` (DING) extension renders through CPU-Cairo on Wayland (~20 FPS), whereas Mutter compositor window drags and animations run at locked ~120 FPS.

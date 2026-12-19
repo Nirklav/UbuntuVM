@@ -1,5 +1,6 @@
 [Unit]
 Description=UbuntuVM virtual X11 display
+ConditionKernelCommandLine=!ubuntuvm.display=virtio-gpu
 After=ubuntuvm-network.service ubuntuvm-rfb.socket
 Requires=ubuntuvm-network.service ubuntuvm-rfb.socket
 PartOf=ubuntuvm-desktop.service

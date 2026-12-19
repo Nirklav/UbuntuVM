@@ -1,14 +1,21 @@
 [Unit]
-Description=UbuntuVM X11 input bridge
+Description=UbuntuVM Wayland input and clipboard bridge
 ConditionKernelCommandLine=ubuntuvm.display=virtio-gpu
-BindsTo=ubuntuvm-display.service
-After=ubuntuvm-display.service
+Requires=ubuntuvm-network.service ubuntuvm-rfb.socket
+After=ubuntuvm-network.service ubuntuvm-rfb.socket
 PartOf=ubuntuvm-desktop.service
 
 [Service]
 User=ubuntu
-Environment=DISPLAY=:0 XAUTHORITY=/run/ubuntuvm-display/Xauthority
-Environment=LD_PRELOAD=/usr/local/libexec/ubuntuvm/input-only.so
-ExecStart=/usr/bin/x0tigervncserver -rfbport -1 -rfbunixpath /run/ubuntuvm-display/rfb -rfbunixmode 0600 -SecurityTypes None -AlwaysShared -AcceptSetDesktopSize=0 -Desktop=UbuntuVM-virtio-gpu-input -SendPrimary=0 -SetPrimary=0
+SupplementaryGroups=input
+RuntimeDirectory=ubuntuvm-display
+RuntimeDirectoryMode=0700
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
+ExecStartPre=+/bin/sh -c 'if [ -e /dev/uinput ]; then chgrp input /dev/uinput && chmod 0660 /dev/uinput; fi'
+ExecStart=/usr/bin/python3 /usr/local/libexec/ubuntuvm/wayland-input.py
 ExecStartPost=/usr/local/libexec/ubuntuvm/wait-input.sh
-TimeoutStartSec=15
+Restart=on-failure
+RestartSec=1
+StandardOutput=journal+console
+StandardError=journal+console
+TimeoutStartSec=90

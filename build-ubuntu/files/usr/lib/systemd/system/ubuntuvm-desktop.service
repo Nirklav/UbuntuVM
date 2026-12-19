@@ -1,16 +1,22 @@
 [Unit]
 Description=UbuntuVM GNOME desktop
-Requires=ubuntuvm-display.service ubuntuvm-input.service
-After=ubuntuvm-display.service ubuntuvm-input.service systemd-user-sessions.service
+Wants=ubuntuvm-display.service ubuntuvm-input.service
+After=ubuntuvm-display.service systemd-user-sessions.service systemd-logind.service
 
 [Service]
 User=ubuntu
 WorkingDirectory=/home/ubuntu
-PAMName=login
-Environment=DISPLAY=:0 XAUTHORITY=/run/ubuntuvm-display/Xauthority
-Environment=XDG_SESSION_TYPE=x11 XDG_CURRENT_DESKTOP=ubuntu:GNOME XDG_SESSION_DESKTOP=ubuntu-xorg
-Environment=DESKTOP_SESSION=ubuntu-xorg GNOME_SHELL_SESSION_MODE=ubuntu
-ExecStart=/usr/bin/gnome-session --session=ubuntu
+PAMName=ubuntuvm-desktop
+TTYPath=/dev/tty7
+Environment=XDG_SESSION_TYPE=wayland
+Environment=XDG_SESSION_CLASS=user
+Environment=XDG_CURRENT_DESKTOP=ubuntu:GNOME
+Environment=XDG_SESSION_DESKTOP=ubuntu
+Environment=DESKTOP_SESSION=ubuntu
+Environment=GNOME_SHELL_SESSION_MODE=ubuntu
+Environment=XDG_VTNR=7
+ExecStartPre=+/usr/local/libexec/ubuntuvm/desktop-pre.sh
+ExecStart=/usr/local/libexec/ubuntuvm/desktop.sh
 ExecStartPost=+/usr/local/libexec/ubuntuvm/wait-desktop.sh
 StandardOutput=journal+console
 StandardError=journal+console

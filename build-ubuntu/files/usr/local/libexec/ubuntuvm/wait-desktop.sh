@@ -3,7 +3,20 @@ set -eu
 started=$(date +%s)
 desktop_uid=$(id -u ubuntu)
 
+wayland_mode=0
+case " $(cat /proc/cmdline) " in
+    *" ubuntuvm.display=virtio-gpu "*) wayland_mode=1 ;;
+esac
+
 window_manager() {
+    if [ "$wayland_mode" -eq 1 ]; then
+        runuser -u ubuntu -- busctl --address="unix:path=/run/user/$desktop_uid/bus" \
+            --timeout=2s --auto-start=no get-property org.gnome.Mutter.RemoteDesktop \
+            /org/gnome/Mutter/RemoteDesktop org.gnome.Mutter.RemoteDesktop Version >/dev/null 2>&1 || return 1
+        ss -H -lx | grep -Fq ' /run/ubuntuvm-display/rfb ' || return 1
+        printf 'wayland\n'
+        return 0
+    fi
     root_check=$(timeout 5s xprop -root -notype _NET_SUPPORTING_WM_CHECK 2>/dev/null) || return 1
     case "$root_check" in
         '_NET_SUPPORTING_WM_CHECK: window id # 0x'*) ;;
