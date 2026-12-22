@@ -60,19 +60,26 @@ final class GuestRuntime {
     static List<String> bootParameters(Context context) {
         List<String> parameters = new ArrayList<>();
         parameters.add("systemd.clock-usec=" + System.currentTimeMillis() * 1000L);
+        String dns = activeDnsServers(context);
+        if (!dns.isEmpty()) parameters.add("podroid.dns=" + dns);
+        return parameters;
+    }
+
+    static String activeDnsServers(Context context) {
         ConnectivityManager connectivity = context.getSystemService(ConnectivityManager.class);
-        if (connectivity == null) return parameters;
-        LinkProperties link = connectivity.getLinkProperties(connectivity.getActiveNetwork());
-        if (link == null) return parameters;
-        String dns = link.getDnsServers().stream()
+        if (connectivity == null) return "";
+        return collectDnsServers(connectivity.getLinkProperties(connectivity.getActiveNetwork()));
+    }
+
+    static String collectDnsServers(LinkProperties link) {
+        if (link == null) return "";
+        return link.getDnsServers().stream()
                 .filter(address -> address instanceof Inet4Address
                         && !address.isLoopbackAddress() && !address.isAnyLocalAddress())
                 .map(InetAddress::getHostAddress)
                 .distinct()
                 .limit(3)
                 .collect(Collectors.joining(","));
-        if (!dns.isEmpty()) parameters.add("podroid.dns=" + dns);
-        return parameters;
     }
 
     static synchronized File prepareDisk(Context context, StartupCancellation startup) throws IOException {

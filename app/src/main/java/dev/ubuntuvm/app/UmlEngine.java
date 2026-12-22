@@ -18,7 +18,9 @@ final class UmlEngine implements AutoCloseable {
     private final Context context;
     private final File directory;
     private final String appsToken = UUID.randomUUID().toString().replace("-", "");
-    private Process supervisor;
+    private final String audioToken = UUID.randomUUID().toString().replace("-", "");
+    private final String syncToken = UUID.randomUUID().toString().replace("-", "");
+    private volatile Process supervisor;
     private MediaCodecBridge mediaCodec;
 
     UmlEngine(Context context) {
@@ -46,19 +48,26 @@ final class UmlEngine implements AutoCloseable {
         File disk = GuestRuntime.prepareDisk(context, startup);
         stageIntegration(startup);
         startup.throwIfCancelled();
-        for (String path : List.of("desktop.sock", "apps.sock", "framebuffer.sock", "window.sock",
+        for (String path : List.of("desktop.sock", "apps.sock", "audio.sock", "sync.sock",
+                "framebuffer.sock", "window.sock",
                 "virtio-gpu.sock", "vsync.shm",
                 "guest/mconsole", "guest/pid")) {
             Files.deleteIfExists(directory.toPath().resolve(path));
         }
 
+        VmConfig config = VmConfig.load(context);
         List<String> arguments = new ArrayList<>(List.of(
                 launcher.getAbsolutePath(), program.getAbsolutePath(), router.getAbsolutePath(),
                 graphics.getAbsolutePath(), kernel.getAbsolutePath(),
-                "stub_exe=" + stub.getAbsolutePath(), "mem=4096M", "ncpus=4", "ubd0=" + disk.getAbsolutePath(),
+                "stub_exe=" + stub.getAbsolutePath(),
+                "mem=" + config.ramMb() + "M", "ncpus=" + config.vcpus(),
+                "ubd0=" + disk.getAbsolutePath(),
                 "root=/dev/ubda", "rw", "initrd=" + INTEGRATION_IMAGE, "rdinit=/init",
                 "seccomp=auto", "con=null", "con0=null,fd:1",
-                "uml_dir=" + directory.getAbsolutePath(), "umid=guest", "ubuntuvm.apps_token=" + appsToken));
+                "uml_dir=" + directory.getAbsolutePath(), "umid=guest",
+                "ubuntuvm.apps_token=" + appsToken,
+                "ubuntuvm.audio_token=" + audioToken,
+                "ubuntuvm.sync_token=" + syncToken));
         arguments.addAll(GuestRuntime.bootParameters(context));
         if (GuestDisk.needsGrowth(disk)) arguments.add("ubuntuvm.grow_root=1");
         startup.throwIfCancelled();
@@ -77,6 +86,12 @@ final class UmlEngine implements AutoCloseable {
         ProcessBuilder builder = new ProcessBuilder(arguments);
         builder.directory(directory);
         builder.environment().put("TMPDIR", directory.getAbsolutePath());
+        String portForwards = config.portForwardsEnv();
+        if (!portForwards.isEmpty()) {
+            builder.environment().put("UBUNTUVM_PORT_FORWARDS", portForwards);
+        } else {
+            builder.environment().remove("UBUNTUVM_PORT_FORWARDS");
+        }
         builder.redirectErrorStream(true);
         supervisor = startup.launch(builder);
         return supervisor;
@@ -106,10 +121,34 @@ final class UmlEngine implements AutoCloseable {
         return new GuestApps(new File(directory, "apps.sock"), appsToken);
     }
 
+    LocalSocket connectAudio() throws IOException {
+        return GuestRuntime.connect(new File(directory, "audio.sock"));
+    }
+
+    String audioToken() {
+        return audioToken;
+    }
+
+    LocalSocket connectSync() throws IOException {
+        return GuestRuntime.connect(new File(directory, "sync.sock"));
+    }
+
+    String syncToken() {
+        return syncToken;
+    }
+
     void requestShutdown() throws IOException {
         Process running = supervisor;
         if (running != null && running.isAlive()) {
             running.getOutputStream().write('q');
+            running.getOutputStream().flush();
+        }
+    }
+
+    void requestForceStop() throws IOException {
+        Process running = supervisor;
+        if (running != null && running.isAlive()) {
+            running.getOutputStream().write('k');
             running.getOutputStream().flush();
         }
     }

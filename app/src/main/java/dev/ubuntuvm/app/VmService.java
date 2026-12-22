@@ -1,5 +1,6 @@
 package dev.ubuntuvm.app;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -7,9 +8,13 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.content.pm.ServiceInfo;
 import android.net.LocalSocket;
 import android.net.Uri;
 import android.os.Binder;
+import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
@@ -37,6 +42,8 @@ import java.util.zip.ZipException;
 public final class VmService extends Service {
     private static final String CHANNEL = "vm";
     private static final int NOTIFICATION = 1;
+    static final String ACTION_SHUTDOWN = "dev.ubuntuvm.app.action.SHUTDOWN";
+    static final String ACTION_FORCE_STOP = "dev.ubuntuvm.app.action.FORCE_STOP";
     private static final long BOOT_TIMEOUT_MS = 180_000;
     private static final int STARTUP_LOG_LIMIT = 32_768;
     private static final String INTEGRATION_MARKER = "UbuntuVM integration ";
@@ -44,7 +51,11 @@ public final class VmService extends Service {
     private static final long CLIPBOARD_RECONNECT_MS = 2000;
     // Allow 15 seconds for mconsole, 120 seconds for guest shutdown, and process-group cleanup.
     private static final long SHUTDOWN_WAIT_SECONDS = 140;
+    private static final long FORCE_STOP_WAIT_SECONDS = 3;
     private static final int UML_SHUTDOWN_TIMEOUT_EXIT = 124; // build-uml/supervisor.c
+    private static final String AUDIO_PREFS = "audio";
+    private static final String PREF_AUDIO_MUTED = "muted";
+    private static final String PREF_MIC_ENABLED = "microphone";
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService displayRequests = Executors.newSingleThreadExecutor();
     private final Connection binder = new Connection();
@@ -86,8 +97,12 @@ public final class VmService extends Service {
         final CompletableFuture<Process> process = new CompletableFuture<>();
         final CompletableFuture<String> stopFinished = new CompletableFuture<>();
         volatile boolean stopping;
+        volatile boolean forceStopped;
+        volatile boolean rebootRequested;
         volatile String console = "";
         RfbClipboardConnection clipboard;
+        AudioBridge audio;
+        HostSync hostSync;
         String stopReason = "";
         // Accessed only by the display request worker.
         GuestApps.DisplayMode defaultDisplayMode;
@@ -101,6 +116,16 @@ public final class VmService extends Service {
             clipboardSync.close();
             if (clipboard != null) clipboard.close();
             clipboard = null;
+        }
+
+        void closeAudio() {
+            if (audio != null) audio.close();
+            audio = null;
+        }
+
+        void closeHostSync() {
+            if (hostSync != null) hostSync.close();
+            hostSync = null;
         }
     }
 
@@ -170,6 +195,53 @@ public final class VmService extends Service {
         void stopGuest() {
             if (active != null) requestStop(active, "");
         }
+
+        void rebootGuest() {
+            Run run = active;
+            if (run != null) requestStop(run, "", true);
+        }
+
+        void forceStopGuest() {
+            if (active != null) requestForceStop(active);
+        }
+
+        boolean isAudioMuted() {
+            return audioPreferences().getBoolean(PREF_AUDIO_MUTED, false);
+        }
+
+        void setAudioMuted(boolean muted) {
+            audioPreferences().edit().putBoolean(PREF_AUDIO_MUTED, muted).apply();
+            Run run = active;
+            if (run != null && run.audio != null) run.audio.setOutputMuted(muted);
+        }
+
+        boolean isMicrophoneEnabled() {
+            Run run = active;
+            if (run != null && run.audio != null) return run.audio.isMicrophoneEnabled();
+            return audioPreferences().getBoolean(PREF_MIC_ENABLED, false)
+                    && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+        }
+
+        boolean setMicrophoneEnabled(boolean enabled) {
+            if (enabled) {
+                if (active == null || state.phase() != Phase.READY
+                        || checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                    if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                        audioPreferences().edit().putBoolean(PREF_MIC_ENABLED, false).apply();
+                    }
+                    return false;
+                }
+            }
+            boolean applied = !enabled || updateForeground(R.string.vm_notification_running, true);
+            boolean finalState = enabled && applied;
+            if (!finalState && active != null && state.phase() == Phase.READY) {
+                updateForeground(R.string.vm_notification_running, false);
+            }
+            audioPreferences().edit().putBoolean(PREF_MIC_ENABLED, finalState).apply();
+            Run run = active;
+            if (run != null && run.audio != null) run.audio.setMicrophoneEnabled(finalState);
+            return finalState == enabled;
+        }
     }
 
     @FunctionalInterface
@@ -210,6 +282,103 @@ public final class VmService extends Service {
         };
     }
 
+    private SharedPreferences audioPreferences() {
+        return getSharedPreferences(AUDIO_PREFS, MODE_PRIVATE);
+    }
+
+    private boolean updateForeground(int text, boolean includeMicrophone) {
+        Notification built = notification(text);
+        if (Build.VERSION.SDK_INT >= 34) {
+            int base = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE;
+            if (includeMicrophone
+                    && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                try {
+                    startForeground(NOTIFICATION, built, base | ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+                    return true;
+                } catch (SecurityException | IllegalStateException error) {
+                    Log.w("UbuntuVM", "Cannot elevate foreground service for microphone", error);
+                    try {
+                        startForeground(NOTIFICATION, built, base);
+                    } catch (SecurityException | IllegalStateException ignored) {
+                    }
+                    return false;
+                }
+            }
+            startForeground(NOTIFICATION, built, base);
+            return !includeMicrophone;
+        }
+        if (includeMicrophone
+                && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            try {
+                startForeground(NOTIFICATION, built, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+                return true;
+            } catch (SecurityException | IllegalStateException error) {
+                Log.w("UbuntuVM", "Cannot start microphone foreground service", error);
+                try {
+                    startForeground(NOTIFICATION, built);
+                } catch (SecurityException | IllegalStateException ignored) {
+                }
+                return false;
+            }
+        }
+        startForeground(NOTIFICATION, built);
+        return !includeMicrophone;
+    }
+
+    private void handleCaptureError(Run run) {
+        if (active != run || run.stopping) return;
+        audioPreferences().edit().putBoolean(PREF_MIC_ENABLED, false).apply();
+        if (run.audio != null) run.audio.setMicrophoneEnabled(false);
+        if (state.phase() == Phase.READY) {
+            updateForeground(R.string.vm_notification_running, false);
+        }
+    }
+
+    private void handleBecomingNoisy(Run run) {
+        if (active != run || run.stopping) return;
+        binder.setAudioMuted(true);
+    }
+
+    private void openAudio(Run run) {
+        run.closeAudio();
+        AudioBridge bridge = new AudioBridge(this, () -> {
+            if (active != run || run.stopping) {
+                throw new IOException("Ubuntu is no longer running.");
+            }
+            LocalSocket socket = run.engine.connectAudio();
+            if (active == run && !run.stopping) return socket;
+            socket.close();
+            throw new IOException("Ubuntu stopped while connecting audio.");
+        }, run.engine.audioToken(), () -> main.post(() -> handleCaptureError(run)),
+                () -> main.post(() -> handleBecomingNoisy(run)));
+        SharedPreferences prefs = audioPreferences();
+        bridge.setOutputMuted(prefs.getBoolean(PREF_AUDIO_MUTED, false));
+        boolean wantMic = prefs.getBoolean(PREF_MIC_ENABLED, false)
+                && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+        if (wantMic) {
+            boolean elevated = updateForeground(R.string.vm_notification_running, true);
+            bridge.setMicrophoneEnabled(elevated);
+            if (!elevated) prefs.edit().putBoolean(PREF_MIC_ENABLED, false).apply();
+        }
+        run.audio = bridge;
+        bridge.start();
+    }
+
+    private void openHostSync(Run run) {
+        run.closeHostSync();
+        HostSync sync = new HostSync(this, () -> {
+            if (active != run || run.stopping) {
+                throw new IOException("Ubuntu is no longer running.");
+            }
+            LocalSocket socket = run.engine.connectSync();
+            if (active == run && !run.stopping) return socket;
+            socket.close();
+            throw new IOException("Ubuntu stopped while connecting host sync.");
+        }, run.engine.syncToken());
+        run.hostSync = sync;
+        sync.start();
+    }
+
     private void openClipboard(Run run) {
         // Keep one connection per guest across Activity stops and recreation.
         if (run.clipboard != null) run.clipboardSync.detach(run.clipboard.clipboard());
@@ -236,31 +405,52 @@ public final class VmService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null && intent.getAction() != null) {
+        String action = intent == null ? null : intent.getAction();
+        if (ACTION_SHUTDOWN.equals(action)) {
+            if (active != null) requestStop(active, "");
+            else if (state.phase() != Phase.MAINTENANCE) stopSelf(startId);
+            return START_NOT_STICKY;
+        }
+        if (ACTION_FORCE_STOP.equals(action)) {
+            if (active != null) requestForceStop(active);
+            else if (state.phase() != Phase.MAINTENANCE) stopSelf(startId);
+            return START_NOT_STICKY;
+        }
+        if (action != null) {
+            DiskOperation operation;
+            try {
+                operation = DiskOperation.valueOf(action);
+            } catch (IllegalArgumentException ignored) {
+                if (active == null && state.phase() != Phase.MAINTENANCE) stopSelf(startId);
+                return START_NOT_STICKY;
+            }
             if (active != null || state.phase() == Phase.MAINTENANCE) {
                 Toast.makeText(this, R.string.vm_disk_requires_shutdown, Toast.LENGTH_LONG).show();
             } else {
-                maintainDisk(DiskOperation.valueOf(intent.getAction()), intent.getData(),
-                        intent.getLongExtra("bytes", 0));
+                maintainDisk(operation, intent.getData(), intent.getLongExtra("bytes", 0));
             }
             return START_NOT_STICKY;
         }
         if (state.phase() == Phase.MAINTENANCE) return START_NOT_STICKY;
         if (active == null) {
-            Run run = new Run(new UmlEngine(getApplicationContext()), new ClipboardSync(this, main));
-            active = run;
-            startupLog = "";
-            integrationStatus = getString(R.string.vm_integration_unknown);
-            integrationFailed = false;
-            publish(Phase.STARTING, getString(R.string.vm_preparing_disk));
-            startForeground(NOTIFICATION, notification(R.string.vm_notification_starting));
-            new Thread(() -> boot(run), "Ubuntu virtual machine").start();
+            startNewRun();
         }
         return START_NOT_STICKY;
     }
 
+    private void startNewRun() {
+        Run run = new Run(new UmlEngine(getApplicationContext()), new ClipboardSync(this, main));
+        active = run;
+        startupLog = "";
+        integrationStatus = getString(R.string.vm_integration_unknown);
+        integrationFailed = false;
+        publish(Phase.STARTING, getString(R.string.vm_preparing_disk));
+        updateForeground(R.string.vm_notification_starting, false);
+        new Thread(() -> boot(run), "Ubuntu virtual machine").start();
+    }
+
     private void maintainDisk(DiskOperation operation, Uri document, long bytes) {
-        startForeground(NOTIFICATION, notification(operation.working));
+        updateForeground(operation.working, false);
         publish(Phase.MAINTENANCE, getString(operation.working));
         new Thread(() -> {
             int message = operation.complete;
@@ -294,6 +484,8 @@ public final class VmService extends Service {
         displayRequests.shutdownNow();
         if (run != null) {
             run.closeClipboard();
+            run.closeAudio();
+            run.closeHostSync();
             if (!run.stopping) run.process.thenAccept(Process::destroy);
         }
         super.onDestroy();
@@ -375,10 +567,11 @@ public final class VmService extends Service {
                             if (active == run && !run.stopping) {
                                 main.removeCallbacks(timeout);
                                 startupLog = bootLog;
-                                getSystemService(NotificationManager.class)
-                                        .notify(NOTIFICATION, notification(R.string.vm_notification_running));
-                                openClipboard(run);
                                 publish(Phase.READY, "");
+                                updateForeground(R.string.vm_notification_running, false);
+                                openClipboard(run);
+                                openAudio(run);
+                                openHostSync(run);
                                 if (restored) {
                                     Toast.makeText(this, R.string.vm_disk_restored, Toast.LENGTH_LONG).show();
                                 } else if (integrationFailed) {
@@ -469,22 +662,79 @@ public final class VmService extends Service {
     private void complete(Run run, String detail) {
         if (active != run) return;
         run.closeClipboard();
+        run.closeAudio();
+        run.closeHostSync();
+        boolean reboot = run.rebootRequested && detail.isEmpty() && !run.forceStopped;
         active = null;
+        if (reboot) {
+            startNewRun();
+            return;
+        }
         stopForeground(STOP_FOREGROUND_REMOVE);
         stopSelf();
         publish(detail.isEmpty() ? Phase.IDLE : Phase.ERROR, detail);
     }
 
     private void requestStop(Run run, String reason) {
+        requestStop(run, reason, false);
+    }
+
+    private void requestStop(Run run, String reason, boolean reboot) {
         synchronized (run.startup) {
             if (run.stopping) return;
             run.startup.cancel();
             run.stopReason = reason;
+            run.rebootRequested = reboot;
             run.stopping = true;
         }
         run.closeClipboard();
+        run.closeAudio();
+        run.closeHostSync();
         publish(Phase.STOPPING, "");
+        updateForeground(R.string.vm_stopping, false);
         new Thread(() -> stop(run), "Ubuntu shutdown").start();
+    }
+
+    private void requestForceStop(Run run) {
+        boolean alreadyStopping;
+        synchronized (run.startup) {
+            run.startup.cancel();
+            run.forceStopped = true;
+            run.rebootRequested = false;
+            run.stopReason = "";
+            alreadyStopping = run.stopping;
+            run.stopping = true;
+        }
+        run.closeClipboard();
+        run.closeAudio();
+        run.closeHostSync();
+        publish(Phase.STOPPING, "");
+        updateForeground(R.string.vm_stopping, false);
+        new Thread(() -> forceStop(run, alreadyStopping), "Ubuntu force stop").start();
+    }
+
+    private void forceStop(Run run, boolean alreadyStopping) {
+        try {
+            Process process = run.process.get();
+            if (process.isAlive()) {
+                try {
+                    run.engine.requestForceStop();
+                } catch (IOException error) {
+                    Log.w("UbuntuVM", "Could not send UML supervisor force-stop command", error);
+                    process.destroyForcibly();
+                }
+                if (!process.waitFor(FORCE_STOP_WAIT_SECONDS, TimeUnit.SECONDS)) {
+                    process.destroyForcibly();
+                    process.waitFor(FORCE_STOP_WAIT_SECONDS, TimeUnit.SECONDS);
+                }
+            }
+        } catch (ExecutionException ignored) {
+            // Startup failed before creating a process.
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        } finally {
+            if (!alreadyStopping) run.stopFinished.complete("");
+        }
     }
 
     private void stop(Run run) {
@@ -508,16 +758,18 @@ public final class VmService extends Service {
                     }
                 }
             }
-            int exit = process.exitValue();
-            if (exit == UML_SHUTDOWN_TIMEOUT_EXIT) {
-                detail = getString(R.string.vm_shutdown_forced);
-            } else if (exit != 0) {
-                detail = getString(R.string.vm_shutdown_exited, exit);
+            if (!run.forceStopped) {
+                int exit = process.exitValue();
+                if (exit == UML_SHUTDOWN_TIMEOUT_EXIT) {
+                    detail = getString(R.string.vm_shutdown_forced);
+                } else if (exit != 0) {
+                    detail = getString(R.string.vm_shutdown_exited, exit);
+                }
             }
         } catch (ExecutionException ignored) {
             // The boot worker reports any startup error before creating a process.
         } catch (InterruptedException interrupted) {
-            detail = getString(R.string.vm_shutdown_failed);
+            if (!run.forceStopped) detail = getString(R.string.vm_shutdown_failed);
             Thread.currentThread().interrupt();
         } finally {
             if (!detail.isEmpty()) Log.w("UbuntuVM", detail);
@@ -542,12 +794,28 @@ public final class VmService extends Service {
     private Notification notification(int text) {
         PendingIntent activity = PendingIntent.getActivity(this, 0,
                 new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
-        return new Notification.Builder(this, CHANNEL)
+        Notification.Builder builder = new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(android.R.drawable.ic_dialog_info)
                 .setContentTitle(getApplicationInfo().loadLabel(getPackageManager()))
                 .setContentText(getText(text))
                 .setContentIntent(activity)
-                .setOngoing(true)
-                .build();
+                .setOngoing(true);
+        Phase currentPhase = state.phase();
+        if (currentPhase == Phase.READY || currentPhase == Phase.STARTING) {
+            builder.addAction(new Notification.Action.Builder(
+                    null, getText(R.string.vm_notification_open), activity).build());
+            PendingIntent shutdown = PendingIntent.getService(this, 1,
+                    new Intent(this, VmService.class).setAction(ACTION_SHUTDOWN),
+                    PendingIntent.FLAG_IMMUTABLE);
+            builder.addAction(new Notification.Action.Builder(
+                    null, getText(R.string.vm_shutdown), shutdown).build());
+        } else if (currentPhase == Phase.STOPPING) {
+            PendingIntent forceStop = PendingIntent.getService(this, 2,
+                    new Intent(this, VmService.class).setAction(ACTION_FORCE_STOP),
+                    PendingIntent.FLAG_IMMUTABLE);
+            builder.addAction(new Notification.Action.Builder(
+                    null, getText(R.string.vm_force_stop), forceStop).build());
+        }
+        return builder.build();
     }
 }
