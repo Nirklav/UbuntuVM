@@ -82,10 +82,10 @@ def application_icon(app_id):
 
 def launch_app(app_id):
     if app_id == "firefox.desktop":
-        # A desktop Firefox instance otherwise opens on :0 or locks the default profile.
-        profile = Path.home() / ".mozilla/firefox/ubuntuvm-window"
-        profile.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.execl("/usr/local/bin/firefox", "firefox", "--no-remote", "--profile", str(profile))
+        # Share the default profile with desktop Firefox; the wrapper hands off
+        # the profile cleanly if Firefox is already running on the desktop.
+        os.environ["UBUNTUVM_FIREFOX_WINDOW"] = "1"
+        os.execl("/usr/local/bin/firefox", "firefox", "--no-remote")
     app = Gio.DesktopAppInfo.new(app_id)
     if app is None:
         raise RuntimeError(f"Could not find {app_id}")
@@ -167,11 +167,14 @@ class AppWindow:
         self.screen_size = None
         runtime = directory / "runtime"
         runtime.mkdir(mode=0o700)
+        user_runtime = f"/run/user/{os.getuid()}"
         self.env = dict(os.environ, DISPLAY=self.display, XAUTHORITY=self.authority,
                         XDG_RUNTIME_DIR=str(runtime), XDG_CURRENT_DESKTOP="Openbox",
                         XDG_SESSION_DESKTOP="openbox", XDG_SESSION_TYPE="x11",
                         GDK_BACKEND="x11", QT_QPA_PLATFORM="xcb", GSK_RENDERER="cairo",
-                        LIBGL_ALWAYS_SOFTWARE="1")
+                        LIBGL_ALWAYS_SOFTWARE="1",
+                        PIPEWIRE_RUNTIME_DIR=user_runtime,
+                        PULSE_SERVER=f"unix:{user_runtime}/pulse/native")
         for name in ("DBUS_SESSION_BUS_ADDRESS", "WAYLAND_DISPLAY", "DESKTOP_STARTUP_ID"):
             self.env.pop(name, None)
 
@@ -291,9 +294,12 @@ class AppWindow:
     def close(self):
         for process in reversed(self.processes):
             self.signal_group(process, signal.SIGTERM)
-        # Keep process IDs reserved until every group has been signalled.
-        if self.processes:
-            time.sleep(0.4)
+        # Allow apps like Firefox time to flush their profile before SIGKILL.
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if all(process.poll() is not None for process in self.processes):
+                break
+            time.sleep(0.05)
         for process in reversed(self.processes):
             self.signal_group(process, signal.SIGKILL)
         for process in self.processes:
@@ -445,7 +451,7 @@ class Request(socketserver.BaseRequestHandler):
         finally:
             AppWindow.signal_group(app, signal.SIGTERM)
             try:
-                app.wait(timeout=1)
+                app.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 AppWindow.signal_group(app, signal.SIGKILL)
                 app.wait()

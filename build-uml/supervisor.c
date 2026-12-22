@@ -197,7 +197,7 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    int status = 0, backend_status = 0, poweroff_sent = 0;
+    int status = 0, backend_status = 0, poweroff_sent = 0, force_kill = 0;
     int graphics_failed = 0;
     int64_t deadline = 0;
     struct pollfd input = { .fd = STDIN_FILENO, .events = POLLIN };
@@ -232,12 +232,19 @@ int main(int argc, char **argv)
             if (!deadline)
                 deadline = milliseconds() + MCONSOLE_WAIT_MS;
         }
-        if (!deadline && poll(&input, 1, 0) > 0) {
+        if (input.fd >= 0 && poll(&input, 1, 0) > 0) {
             char command;
-            if (read(STDIN_FILENO, &command, 1) == 1 && command == 'q')
-                deadline = milliseconds() + MCONSOLE_WAIT_MS;
-            else
+            ssize_t count = read(STDIN_FILENO, &command, 1);
+            if (count == 1) {
+                if (command == 'k') {
+                    force_kill = 1;
+                    break;
+                }
+                if (command == 'q' && !deadline)
+                    deadline = milliseconds() + MCONSOLE_WAIT_MS;
+            } else {
                 input.fd = -1;
+            }
         }
         if (deadline) {
             if (milliseconds() >= deadline)
@@ -252,7 +259,10 @@ int main(int argc, char **argv)
         if ((signal == SIGTERM || signal == SIGINT || signal == SIGHUP) && !deadline)
             deadline = milliseconds() + MCONSOLE_WAIT_MS;
     }
-    fputs(poweroff_sent ? "UML shutdown timed out.\n" : "UML mconsole did not accept poweroff.\n", stderr);
+    if (force_kill)
+        fputs("UML force-stopped by request.\n", stderr);
+    else
+        fputs(poweroff_sent ? "UML shutdown timed out.\n" : "UML mconsole did not accept poweroff.\n", stderr);
     terminate(guest);
     terminate(router);
     terminate(graphics);

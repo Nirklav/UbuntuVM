@@ -9,6 +9,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 
@@ -155,6 +156,46 @@ static int forward_port(Slirp *slirp, const char *path, struct in_addr address, 
                              (const struct sockaddr *)&guest, sizeof(guest), 0);
 }
 
+static void add_user_port_forwards(Slirp *slirp, struct in_addr guest_addr)
+{
+    const char *spec = getenv("UBUNTUVM_PORT_FORWARDS");
+    if (!spec || !*spec) return;
+
+    struct in_addr loopback = { .s_addr = htonl(INADDR_LOOPBACK) };
+    int count = 0;
+    const char *cursor = spec;
+    while (*cursor && count < 16) {
+        const char *comma = strchr(cursor, ',');
+        size_t len = comma ? (size_t)(comma - cursor) : strlen(cursor);
+        if (len > 0 && len < 32) {
+            char item[32];
+            memcpy(item, cursor, len);
+            item[len] = '\0';
+            char *colon = strchr(item, ':');
+            if (colon) {
+                *colon = '\0';
+                char *end1 = NULL, *end2 = NULL;
+                long host_port = strtol(item, &end1, 10);
+                long guest_port = strtol(colon + 1, &end2, 10);
+                if (end1 != item && *end1 == '\0' && end2 != colon + 1 && *end2 == '\0'
+                        && host_port >= 1024 && host_port <= 65535
+                        && guest_port >= 1 && guest_port <= 65535
+                        && (guest_port < 5900 || guest_port > 5903)) {
+                    if (slirp_add_hostfwd(slirp, 0, loopback, (int)host_port,
+                                          guest_addr, (int)guest_port) == 0) {
+                        count++;
+                    } else {
+                        fprintf(stderr, "UML network: cannot forward 127.0.0.1:%ld -> %ld\n",
+                                host_port, guest_port);
+                    }
+                }
+            }
+        }
+        if (!comma) break;
+        cursor = comma + 1;
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2) {
@@ -195,6 +236,13 @@ int main(int argc, char **argv)
         if (forward_port(slirp, "apps.sock", config.vdhcp_start, 5901) != 0) {
             fputs("Cannot open the UML application window socket.\n", stderr);
         }
+        if (forward_port(slirp, "audio.sock", config.vdhcp_start, 5902) != 0) {
+            fputs("Cannot open the UML audio socket.\n", stderr);
+        }
+        if (forward_port(slirp, "sync.sock", config.vdhcp_start, 5903) != 0) {
+            fputs("Cannot open the UML host sync socket.\n", stderr);
+        }
+        add_user_port_forwards(slirp, config.vdhcp_start);
         result = run_network(&network, slirp);
     } else {
         fputs("Cannot open the UML desktop input socket.\n", stderr);

@@ -1,8 +1,160 @@
-#!/bin/sh
+#!/usr/bin/python3
+import configparser
+import fcntl
+import os
+from pathlib import Path
+import re
+import signal
+import stat
+import sys
+import time
 
-if [ "${UBUNTUVM_MEDIACODEC:-0}" = 1 ] && [ -c /dev/dri/ubuntuvm-codec ] &&
-        [ -r /usr/lib/ubuntuvm-ffmpeg/libavcodec.so.60 ]; then
-    export LD_LIBRARY_PATH="/usr/lib/ubuntuvm-ffmpeg${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-fi
 
-exec /usr/bin/firefox "$@"
+FIREFOX_BIN = "/usr/bin/firefox"
+FFMPEG_DIR = "/usr/lib/ubuntuvm-ffmpeg"
+CODEC_DEVICE = "/dev/dri/ubuntuvm-codec"
+WINDOW_ENV = "UBUNTUVM_FIREFOX_WINDOW"
+SKIP_SWITCH_FLAGS = {
+    "-P", "--profile", "-profile", "--ProfileManager", "-ProfileManager",
+    "-h", "--help", "-v", "--version", "--headless",
+}
+LOCK_PID_RE = re.compile(r":\+(\d+)\Z")
+
+
+def should_manage_profile(argv):
+    for arg in argv:
+        if arg in SKIP_SWITCH_FLAGS or arg.startswith("--profile=") or arg.startswith("-profile="):
+            return False
+    return True
+
+
+def default_profile_dirs(firefox_home):
+    ini_path = firefox_home / "profiles.ini"
+    if not ini_path.is_file():
+        return []
+    parser = configparser.RawConfigParser()
+    try:
+        parser.read(ini_path, encoding="utf-8")
+    except (OSError, configparser.Error):
+        return []
+
+    dirs = []
+    seen = set()
+
+    def add_path(raw_path, is_relative=True):
+        if not raw_path:
+            return
+        candidate = (firefox_home / raw_path) if is_relative and not os.path.isabs(raw_path) else Path(raw_path)
+        if candidate not in seen and candidate.is_dir():
+            seen.add(candidate)
+            dirs.append(candidate)
+
+    for section in parser.sections():
+        if section.startswith("Install"):
+            add_path(parser.get(section, "Default", fallback=""), is_relative=True)
+    for section in parser.sections():
+        if section.startswith("Profile") and parser.get(section, "Default", fallback="0") == "1":
+            is_rel = parser.get(section, "IsRelative", fallback="1") != "0"
+            add_path(parser.get(section, "Path", fallback=""), is_relative=is_rel)
+    return dirs
+
+
+def read_lock_pid(profile_dir):
+    lock_path = profile_dir / "lock"
+    try:
+        target = os.readlink(lock_path)
+    except OSError:
+        return None
+    match = LOCK_PID_RE.search(target)
+    return int(match.group(1)) if match else None
+
+
+def read_proc_env(pid):
+    try:
+        data = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return None
+    return set(data.split(b"\0"))
+
+
+def process_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def stop_profile_holder(pid, profile_dir):
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if not process_alive(pid):
+            return
+        time.sleep(0.1)
+    if process_alive(pid):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+        kill_deadline = time.monotonic() + 1.0
+        while time.monotonic() < kill_deadline and process_alive(pid):
+            time.sleep(0.05)
+
+
+def handoff_profile_if_needed():
+    firefox_home = Path.home() / ".mozilla/firefox"
+    if not firefox_home.is_dir():
+        return
+    want_window = os.environ.get(WINDOW_ENV) == "1"
+    switch_lock = firefox_home / ".ubuntuvm-switch.lock"
+    try:
+        lock_file = switch_lock.open("a+")
+    except OSError:
+        return
+    try:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+    except OSError:
+        lock_file.close()
+        return
+
+    # Keep lock_file open (CLOEXEC) until os.execv replaces this process.
+    for profile_dir in default_profile_dirs(firefox_home):
+        pid = read_lock_pid(profile_dir)
+        if pid is None or pid == os.getpid():
+            continue
+        env_items = read_proc_env(pid)
+        if env_items is None:
+            continue
+        holder_is_window = f"{WINDOW_ENV}=1".encode("ascii") in env_items
+        if holder_is_window != want_window or want_window:
+            stop_profile_holder(pid, profile_dir)
+    return lock_file
+
+
+def setup_mediacodec_env():
+    if os.environ.get("UBUNTUVM_MEDIACODEC", "0") != "1":
+        return
+    try:
+        mode = os.stat(CODEC_DEVICE).st_mode
+    except OSError:
+        return
+    if stat.S_ISCHR(mode) and os.access(f"{FFMPEG_DIR}/libavcodec.so.60", os.R_OK):
+        existing = os.environ.get("LD_LIBRARY_PATH", "")
+        os.environ["LD_LIBRARY_PATH"] = f"{FFMPEG_DIR}:{existing}" if existing else FFMPEG_DIR
+
+
+def main():
+    args = sys.argv[1:]
+    _lock = handoff_profile_if_needed() if should_manage_profile(args) else None
+    setup_mediacodec_env()
+    os.execv(FIREFOX_BIN, [FIREFOX_BIN, *args])
+
+
+if __name__ == "__main__":
+    main()

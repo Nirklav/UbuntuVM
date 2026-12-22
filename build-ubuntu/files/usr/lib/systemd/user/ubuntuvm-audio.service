@@ -1,0 +1,14 @@
+[Unit]
+Description=UbuntuVM PipeWire audio bridge
+After=pipewire.service wireplumber.service
+Wants=pipewire.service wireplumber.service
+PartOf=pipewire.service
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/local/libexec/ubuntuvm/audio-bridge
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

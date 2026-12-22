@@ -13,21 +13,27 @@ trap 'rm -rf "$work"' EXIT
 package=$work/package
 mkdir -p "$package/DEBIAN" "$output"
 cp -a "$source/files/." "$package/"
+find "$package" -type d -name '__pycache__' -exec rm -rf {} +
+find "$package" -type f -name '*.pyc' -delete
 find "$package" -type d -exec chmod 0755 {} +
 find "$package" -type f -exec chmod 0644 {} +
 chmod 0755 "$package/usr/local/libexec/ubuntuvm/"*.sh "$package/usr/local/libexec/ubuntuvm/"*.py "$package/usr/local/bin/firefox"
 for path in usr/lib/ubuntuvm-ffmpeg usr/share/doc/ubuntuvm-ffmpeg \
     usr/local/libexec/ubuntuvm/window-stream usr/local/libexec/ubuntuvm/input-only.so \
-    usr/local/libexec/ubuntuvm/dri3-ring.so; do
+    usr/local/libexec/ubuntuvm/dri3-ring.so usr/local/libexec/ubuntuvm/audio-bridge; do
     mkdir -p "$package/$(dirname "$path")"
     cp -a "$native/$path" "$package/$path"
 done
+mkdir -p "$package/usr/lib/systemd/user/default.target.wants"
+ln -s ../ubuntuvm-audio.service "$package/usr/lib/systemd/user/default.target.wants/ubuntuvm-audio.service"
+mkdir -p "$package/usr/lib/systemd/system/multi-user.target.wants"
+ln -s ../ubuntuvm-host-sync.service "$package/usr/lib/systemd/system/multi-user.target.wants/ubuntuvm-host-sync.service"
 cat > "$package/DEBIAN/control" <<EOF
 Package: ubuntuvm-guest-integration
 Version: $version
 Architecture: arm64
 Maintainer: UbuntuVM
-Depends: tigervncserver (>= 1.16.2), openbox, wmctrl, python3, python3-gi, gir1.2-gtk-3.0, x11-utils, xauth, dbus-x11, libxcomposite1, libxdamage1, libxrender1, libxtst6, libxcb-dri3-0, libgl1-mesa-dri, libegl-mesa0
+Depends: tigervncserver (>= 1.16.2), openbox, wmctrl, python3, python3-gi, gir1.2-gtk-3.0, x11-utils, xauth, dbus-x11, libxcomposite1, libxdamage1, libxrender1, libxtst6, libxcb-dri3-0, libgl1-mesa-dri, libegl-mesa0, pipewire, pipewire-pulse, wireplumber, libpipewire-0.3-0t64
 Replaces: ubuntuvm-acceleration (<= 0.1)
 Description: UbuntuVM guest integration
  Display, input, networking, application windows, file transfers, and Firefox acceleration.

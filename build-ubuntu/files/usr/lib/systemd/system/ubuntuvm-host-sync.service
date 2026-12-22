@@ -1,0 +1,12 @@
+[Unit]
+Description=UbuntuVM host DNS and clock sync
+Requires=ubuntuvm-network.service
+After=ubuntuvm-network.service
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/libexec/ubuntuvm/host-sync.py
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

@@ -9,9 +9,11 @@ RUN sh /build/build-mediacodec-ffmpeg.sh /opt/ubuntuvm-ffmpeg \
 FROM ubuntu:24.04 AS window-stream
 RUN apt-get update \
     && apt-get install -y --no-install-recommends gcc libc6-dev libdrm-dev libx11-dev \
-        libxcomposite-dev libxdamage-dev libxext-dev libxrender-dev libxtst-dev libxcb-dri3-dev
-COPY build-window-stream.sh window-stream.c input-only.c dri3-ring.c /build/
-RUN sh /build/build-window-stream.sh /window-stream
+        libxcomposite-dev libxdamage-dev libxext-dev libxrender-dev libxtst-dev libxcb-dri3-dev \
+        libpipewire-0.3-dev
+COPY build-window-stream.sh window-stream.c input-only.c dri3-ring.c build-audio-bridge.sh audio-bridge.c /build/
+RUN sh /build/build-window-stream.sh /window-stream \
+    && sh /build/build-audio-bridge.sh /audio-bridge
 
 FROM ubuntu:24.04 AS guest
 
@@ -29,12 +31,14 @@ RUN apt-get update \
     && rm /build/install-tigervnc.sh \
     && apt-get -o Dir::Etc::Parts=/dev/null install -y --download-only --no-install-recommends \
         openbox wmctrl python3-gi gir1.2-gtk-3.0 libxcomposite1 libxdamage1 libxrender1 libxtst6 libxcb-dri3-0 \
+        pipewire pipewire-pulse wireplumber libpipewire-0.3-0t64 \
     && mkdir /integration-deps \
     && find /var/cache/apt/archives -maxdepth 1 -name '*.deb' -exec cp -t /integration-deps {} + \
     && mkdir /bootstrap \
     && (cd /bootstrap && apt-get download busybox-static && dpkg-deb -x ./busybox-static_*.deb .) \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         openbox wmctrl python3-gi gir1.2-gtk-3.0 libxcomposite1 libxdamage1 libxrender1 libxtst6 libxcb-dri3-0 \
+        pipewire pipewire-pulse wireplumber libpipewire-0.3-0t64 \
     && rm -rf /var/lib/apt/lists/*
 
 RUN apt-get update \
@@ -49,6 +53,7 @@ COPY --from=media /out/ /
 COPY --from=window-stream /window-stream /usr/local/libexec/ubuntuvm/window-stream
 COPY --from=window-stream /input-only.so /usr/local/libexec/ubuntuvm/input-only.so
 COPY --from=window-stream /dri3-ring.so /usr/local/libexec/ubuntuvm/dri3-ring.so
+COPY --from=window-stream /audio-bridge /usr/local/libexec/ubuntuvm/audio-bridge
 RUN if ! id ubuntu >/dev/null 2>&1; then useradd --uid 1000 --create-home ubuntu; fi \
     && usermod --shell /bin/bash --password '*' --append --groups render ubuntu \
     && printf 'ubuntu ALL=(ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/ubuntuvm \
@@ -60,6 +65,7 @@ COPY --from=guest /bootstrap/usr/bin/busybox /build/busybox
 COPY --from=guest /usr/local/libexec/ubuntuvm/window-stream /input/usr/local/libexec/ubuntuvm/window-stream
 COPY --from=guest /usr/local/libexec/ubuntuvm/input-only.so /input/usr/local/libexec/ubuntuvm/input-only.so
 COPY --from=guest /usr/local/libexec/ubuntuvm/dri3-ring.so /input/usr/local/libexec/ubuntuvm/dri3-ring.so
+COPY --from=guest /usr/local/libexec/ubuntuvm/audio-bridge /input/usr/local/libexec/ubuntuvm/audio-bridge
 COPY --from=guest /usr/lib/ubuntuvm-ffmpeg /input/usr/lib/ubuntuvm-ffmpeg
 COPY --from=guest /usr/share/doc/ubuntuvm-ffmpeg /input/usr/share/doc/ubuntuvm-ffmpeg
 COPY --from=guest /integration-deps /dependencies

@@ -46,10 +46,12 @@ fi
 echo 'Building the ARM64 window streamer and private FFmpeg for Ubuntu 24.04.'
 sysroot=$work/sysroot
 sh "$source/prepare-arm64-sysroot.sh" "$sysroot" libdrm-dev libx11-dev libxcomposite-dev \
-    libxdamage-dev libxext-dev libxrender-dev libxtst-dev libxcb-dri3-dev
+    libxdamage-dev libxext-dev libxrender-dev libxtst-dev libxcb-dri3-dev libpipewire-0.3-dev
 native=$work/native
 CC=$sysroot/cc sh "$source/build-window-stream.sh" "$native/usr/local/libexec/ubuntuvm/window-stream" \
     "$sysroot/usr/include/libdrm"
+CC=$sysroot/cc sh "$source/build-audio-bridge.sh" "$native/usr/local/libexec/ubuntuvm/audio-bridge" \
+    "$sysroot/usr/include/pipewire-0.3" "$sysroot/usr/include/spa-0.2"
 CC=$sysroot/cc sh "$source/build-mediacodec-ffmpeg.sh" "$work/ffmpeg"
 sh "$source/install-mediacodec-ffmpeg.sh" "$work/ffmpeg" "$native"
 
@@ -63,6 +65,7 @@ rm -- "$installer/ubuntuvm-guest-integration.deb"
 rmdir -- "$installer"
 test -x "$root/sbin/resize2fs"
 chroot "$root" /lib/ld-linux-aarch64.so.1 --list /usr/local/libexec/ubuntuvm/window-stream
+chroot "$root" /lib/ld-linux-aarch64.so.1 --list /usr/local/libexec/ubuntuvm/audio-bridge
 chroot "$root" /lib/ld-linux-aarch64.so.1 --library-path /usr/lib/ubuntuvm-ffmpeg \
     --list /usr/lib/ubuntuvm-ffmpeg/libavcodec.so.60
 umount "$root"
