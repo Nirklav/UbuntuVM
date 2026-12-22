@@ -1,18 +1,22 @@
 package dev.ubuntuvm.app;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.view.Display;
+import android.view.Gravity;
 import android.view.View;
-import android.view.ViewGroup;
-import android.widget.AdapterView;
-import android.widget.ArrayAdapter;
 import android.widget.LinearLayout;
-import android.widget.Spinner;
+import android.widget.ScrollView;
 import android.widget.TextView;
+
+import androidx.appcompat.app.AlertDialog;
+
+import com.google.android.material.chip.Chip;
+import com.google.android.material.chip.ChipGroup;
+import com.google.android.material.dialog.MaterialAlertDialogBuilder;
+import com.google.android.material.progressindicator.CircularProgressIndicator;
 
 import java.util.List;
 import java.util.function.Consumer;
@@ -64,6 +68,13 @@ final class DisplayProfiles {
                 settings.getInt(key + "_height", 0), settings.getInt(key + "_scale", 0));
     }
 
+    String summary(Context context, Screen screen) {
+        GuestApps.DisplayMode saved = load(screen);
+        if (saved == null) return context.getString(R.string.vm_display_reset);
+        return context.getString(R.string.vm_display_resolution_value, saved.width(), saved.height())
+                + " · " + context.getString(R.string.vm_display_scale_value, saved.scale());
+    }
+
     void save(Screen screen, GuestApps.DisplayMode mode) {
         String key = screen.name();
         SharedPreferences.Editor edit = settings.edit();
@@ -76,89 +87,145 @@ final class DisplayProfiles {
         edit.apply();
     }
 
+    static AlertDialog showLoading(Activity activity, Screen screen) {
+        LinearLayout row = new LinearLayout(activity);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        int pad = VmUi.dp(activity, 24);
+        row.setPadding(pad, VmUi.dp(activity, 16), pad, VmUi.dp(activity, 8));
+
+        CircularProgressIndicator spinner = new CircularProgressIndicator(activity);
+        spinner.setIndeterminate(true);
+        spinner.setIndicatorSize(VmUi.dp(activity, 24));
+        spinner.setTrackThickness(VmUi.dp(activity, 3));
+        spinner.setIndicatorColor(activity.getColor(R.color.vm_accent));
+        LinearLayout.LayoutParams spinnerParams = new LinearLayout.LayoutParams(-2, -2);
+        spinnerParams.setMarginEnd(VmUi.dp(activity, 14));
+        row.addView(spinner, spinnerParams);
+
+        TextView text = new TextView(activity);
+        text.setText(R.string.vm_display_loading);
+        text.setTextSize(14);
+        text.setTextColor(activity.getColor(R.color.vm_panel_secondary));
+        row.addView(text, new LinearLayout.LayoutParams(0, -2, 1));
+
+        return new MaterialAlertDialogBuilder(activity)
+                .setTitle(screen.label)
+                .setView(row)
+                .setNegativeButton(R.string.cancel, null)
+                .show();
+    }
+
     AlertDialog showEditor(Activity activity, Screen screen, GuestApps.DisplayState state,
                            Consumer<GuestApps.DisplayMode> saveMode) {
         GuestApps.DisplayMode saved = load(screen);
         GuestApps.DisplayMode initial = saved != null && state.modes().contains(saved) ? saved : state.current();
         List<Resolution> resolutions = state.modes().stream().map(Resolution::new).distinct()
                 .collect(Collectors.toList());
+
+        final GuestApps.DisplayMode[] selectedMode = {initial};
+
         LinearLayout fields = new LinearLayout(activity);
         fields.setOrientation(LinearLayout.VERTICAL);
-        int padding = Math.round(24 * activity.getResources().getDisplayMetrics().density);
-        fields.setPadding(padding, padding / 2, padding, 0);
-        Spinner resolution = addField(fields, R.string.vm_display_resolution);
-        Spinner scale = addField(fields, R.string.vm_display_scale);
-        resolution.setAdapter(adapter(activity, resolutions.stream().map(size -> activity.getString(
-                R.string.vm_display_resolution_value, size.width(), size.height())).collect(Collectors.toList())));
-        int initialResolution = resolutions.indexOf(new Resolution(initial));
-        resolution.setSelection(initialResolution);
-        updateScales(scale, state, resolutions.get(initialResolution), initial.scale());
-        resolution.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            @Override
-            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
-                GuestApps.DisplayMode selected = (GuestApps.DisplayMode) scale.getSelectedItem();
-                updateScales(scale, state, resolutions.get(position), selected == null ? 100 : selected.scale());
-            }
+        int pad = VmUi.dp(activity, 20);
+        fields.setPadding(pad, VmUi.dp(activity, 8), pad, VmUi.dp(activity, 16));
 
-            @Override
-            public void onNothingSelected(AdapterView<?> parent) {}
+        TextView scaleTitle = VmUi.sectionLabel(activity, R.string.vm_display_scale);
+        LinearLayout.LayoutParams scaleTitleParams = new LinearLayout.LayoutParams(-1, -2);
+        scaleTitleParams.bottomMargin = VmUi.dp(activity, 8);
+        fields.addView(scaleTitle, scaleTitleParams);
+
+        ChipGroup scaleGroup = new ChipGroup(activity);
+        scaleGroup.setSingleSelection(true);
+        scaleGroup.setSelectionRequired(true);
+        scaleGroup.setChipSpacingHorizontal(VmUi.dp(activity, 8));
+        scaleGroup.setChipSpacingVertical(VmUi.dp(activity, 6));
+        LinearLayout.LayoutParams scaleGroupParams = new LinearLayout.LayoutParams(-1, -2);
+        scaleGroupParams.bottomMargin = VmUi.dp(activity, 18);
+        fields.addView(scaleGroup, scaleGroupParams);
+
+        TextView resTitle = VmUi.sectionLabel(activity, R.string.vm_display_resolution);
+        LinearLayout.LayoutParams resTitleParams = new LinearLayout.LayoutParams(-1, -2);
+        resTitleParams.bottomMargin = VmUi.dp(activity, 8);
+        fields.addView(resTitle, resTitleParams);
+
+        ChipGroup resolutionGroup = new ChipGroup(activity);
+        resolutionGroup.setSingleSelection(true);
+        resolutionGroup.setSelectionRequired(true);
+        resolutionGroup.setChipSpacingHorizontal(VmUi.dp(activity, 8));
+        resolutionGroup.setChipSpacingVertical(VmUi.dp(activity, 6));
+        fields.addView(resolutionGroup, new LinearLayout.LayoutParams(-1, -2));
+
+        Runnable[] rebuildScales = new Runnable[1];
+        final Resolution[] currentRes = {new Resolution(initial)};
+        rebuildScales[0] = () -> {
+            scaleGroup.removeAllViews();
+            List<GuestApps.DisplayMode> modes = state.modes().stream()
+                    .filter(mode -> mode.width() == currentRes[0].width()
+                            && mode.height() == currentRes[0].height())
+                    .collect(Collectors.toList());
+            int preferredScale = selectedMode[0] == null ? 100 : selectedMode[0].scale();
+            GuestApps.DisplayMode fallback = modes.isEmpty() ? null : modes.get(0);
+            GuestApps.DisplayMode matched = fallback;
+            for (GuestApps.DisplayMode mode : modes) {
+                if (mode.scale() == preferredScale) {
+                    matched = mode;
+                    break;
+                }
+            }
+            selectedMode[0] = matched;
+            for (GuestApps.DisplayMode mode : modes) {
+                Chip chip = VmUi.choiceChip(activity,
+                        activity.getString(R.string.vm_display_scale_value, mode.scale()));
+                chip.setId(View.generateViewId());
+                chip.setTag(mode);
+                scaleGroup.addView(chip);
+                if (mode.equals(matched)) chip.setChecked(true);
+            }
+        };
+
+        scaleGroup.setOnCheckedStateChangeListener((group, checkedIds) -> {
+            if (!checkedIds.isEmpty()) {
+                View chip = group.findViewById(checkedIds.get(0));
+                if (chip != null && chip.getTag() instanceof GuestApps.DisplayMode mode) {
+                    selectedMode[0] = mode;
+                }
+            }
         });
-        AlertDialog.Builder dialog = new AlertDialog.Builder(activity)
+
+        for (Resolution size : resolutions) {
+            Chip chip = VmUi.choiceChip(activity,
+                    activity.getString(R.string.vm_display_resolution_value, size.width(), size.height()));
+            chip.setId(View.generateViewId());
+            chip.setTag(size);
+            resolutionGroup.addView(chip);
+            if (size.equals(currentRes[0])) chip.setChecked(true);
+        }
+        rebuildScales[0].run();
+
+        resolutionGroup.setOnCheckedStateChangeListener((group, checkedIds) -> {
+            if (!checkedIds.isEmpty()) {
+                View chip = group.findViewById(checkedIds.get(0));
+                if (chip != null && chip.getTag() instanceof Resolution res) {
+                    currentRes[0] = res;
+                    rebuildScales[0].run();
+                }
+            }
+        });
+
+        ScrollView scroll = new ScrollView(activity);
+        scroll.addView(fields);
+
+        MaterialAlertDialogBuilder dialog = new MaterialAlertDialogBuilder(activity)
                 .setTitle(screen.label)
-                .setView(fields)
+                .setView(scroll)
                 .setNegativeButton(R.string.cancel, null)
-                .setPositiveButton(R.string.vm_display_apply, (ignored, which) ->
-                        saveMode.accept((GuestApps.DisplayMode) scale.getSelectedItem()));
+                .setPositiveButton(R.string.vm_display_apply, (ignored, which) -> {
+                    if (selectedMode[0] != null) saveMode.accept(selectedMode[0]);
+                });
         if (saved != null) {
             dialog.setNeutralButton(R.string.vm_display_reset, (ignored, which) -> saveMode.accept(null));
         }
         return dialog.show();
-    }
-
-    private static Spinner addField(LinearLayout fields, int label) {
-        Context context = fields.getContext();
-        TextView title = new TextView(context);
-        title.setText(label);
-        Spinner spinner = new Spinner(context);
-        spinner.setId(View.generateViewId());
-        title.setLabelFor(spinner.getId());
-        fields.addView(title);
-        fields.addView(spinner, new LinearLayout.LayoutParams(-1, -2));
-        return spinner;
-    }
-
-    private static void updateScales(Spinner spinner, GuestApps.DisplayState state, Resolution resolution,
-                                     int preferredScale) {
-        Context context = spinner.getContext();
-        List<GuestApps.DisplayMode> modes = state.modes().stream()
-                .filter(mode -> mode.width() == resolution.width() && mode.height() == resolution.height())
-                .collect(Collectors.toList());
-        ArrayAdapter<GuestApps.DisplayMode> choices = new ArrayAdapter<>(context,
-                android.R.layout.simple_spinner_item, modes) {
-            @Override
-            public View getView(int position, View convertView, ViewGroup parent) {
-                return scaleLabel((TextView) super.getView(position, convertView, parent), position);
-            }
-
-            @Override
-            public View getDropDownView(int position, View convertView, ViewGroup parent) {
-                return scaleLabel((TextView) super.getDropDownView(position, convertView, parent), position);
-            }
-
-            private View scaleLabel(TextView label, int position) {
-                label.setText(context.getString(R.string.vm_display_scale_value, getItem(position).scale()));
-                return label;
-            }
-        };
-        choices.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-        spinner.setAdapter(choices);
-        int selected = modes.indexOf(new GuestApps.DisplayMode(resolution.width(), resolution.height(), preferredScale));
-        spinner.setSelection(Math.max(0, selected));
-    }
-
-    private static ArrayAdapter<String> adapter(Context context, List<String> items) {
-        ArrayAdapter<String> adapter = new ArrayAdapter<>(context, android.R.layout.simple_spinner_item, items);
-        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-        return adapter;
     }
 }

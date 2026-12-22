@@ -4,15 +4,19 @@ import android.annotation.SuppressLint;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
-import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageButton;
 import android.widget.LinearLayout;
+import android.widget.TextView;
 
 @SuppressLint("ViewConstructor") // Created in code with its target desktop.
 final class DesktopKeyboard extends LinearLayout {
@@ -20,17 +24,21 @@ final class DesktopKeyboard extends LinearLayout {
     private static final String EXTRA_KEYS = "extra_keys";
     private final DesktopView desktop;
     private final SharedPreferences preferences;
+    private final HorizontalScrollView keysScroll;
     private final LinearLayout keys;
-    private final Button ctrl;
-    private final Button alt;
+    private final TextView ctrl;
+    private final TextView alt;
+    private final TextView shift;
+    private final TextView meta;
     private final SharedPreferences.OnSharedPreferenceChangeListener preferenceListener =
             (settings, key) -> applyPreferences();
 
     static DesktopKeyboard addTo(FrameLayout layout, DesktopView desktop) {
         DesktopKeyboard keyboard = new DesktopKeyboard(layout.getContext(), desktop);
-        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(-2, -2, Gravity.END | Gravity.BOTTOM);
-        params.setMarginEnd(keyboard.dp(8));
-        params.bottomMargin = keyboard.dp(4);
+        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
+        params.setMarginEnd(keyboard.dp(12));
+        params.setMarginStart(keyboard.dp(8));
+        params.bottomMargin = keyboard.dp(8);
         layout.addView(keyboard, params);
         keyboard.setVisibility(GONE);
         return keyboard;
@@ -40,22 +48,48 @@ final class DesktopKeyboard extends LinearLayout {
         super(context);
         this.desktop = desktop;
         preferences = context.getSharedPreferences("desktop_input", Context.MODE_PRIVATE);
-        setGravity(Gravity.CENTER_VERTICAL);
+        setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        keysScroll = new HorizontalScrollView(context);
+        keysScroll.setHorizontalScrollBarEnabled(false);
         keys = new LinearLayout(context);
-        addView(keys);
+        keys.setGravity(Gravity.CENTER_VERTICAL);
+        keysScroll.addView(keys);
+        LayoutParams scrollParams = new LayoutParams(0, -2, 1);
+        scrollParams.setMarginEnd(dp(8));
+        addView(keysScroll, scrollParams);
+
         addKey(R.string.vm_key_escape, () -> desktop.pressExtraKey(KeyEvent.KEYCODE_ESCAPE, 0xff1b));
         addKey(R.string.vm_key_tab, () -> desktop.pressExtraKey(KeyEvent.KEYCODE_TAB, RfbMessages.TAB));
         ctrl = addKey(R.string.vm_key_ctrl, () -> desktop.toggleExtraModifier(KeyEvent.KEYCODE_CTRL_LEFT, 0xffe3));
         alt = addKey(R.string.vm_key_alt, () -> desktop.toggleExtraModifier(KeyEvent.KEYCODE_ALT_LEFT, 0xffe9));
+        shift = addKey(R.string.vm_key_shift, () -> desktop.toggleExtraModifier(KeyEvent.KEYCODE_SHIFT_LEFT, 0xffe1));
+        meta = addKey(R.string.vm_key_super, () -> desktop.toggleExtraModifier(KeyEvent.KEYCODE_META_LEFT, 0xffeb));
+
+        addKey(R.string.vm_key_left, () -> desktop.pressExtraKey(KeyEvent.KEYCODE_DPAD_LEFT, 0xff51));
+        addKey(R.string.vm_key_down, () -> desktop.pressExtraKey(KeyEvent.KEYCODE_DPAD_DOWN, 0xff54));
+        addKey(R.string.vm_key_up, () -> desktop.pressExtraKey(KeyEvent.KEYCODE_DPAD_UP, 0xff52));
+        addKey(R.string.vm_key_right, () -> desktop.pressExtraKey(KeyEvent.KEYCODE_DPAD_RIGHT, 0xff53));
+
+        addKey(R.string.vm_key_home, () -> desktop.pressExtraKey(KeyEvent.KEYCODE_MOVE_HOME, 0xff50));
+        addKey(R.string.vm_key_end, () -> desktop.pressExtraKey(KeyEvent.KEYCODE_MOVE_END, 0xff57));
+        addKey(R.string.vm_key_pgup, () -> desktop.pressExtraKey(KeyEvent.KEYCODE_PAGE_UP, 0xff55));
+        addKey(R.string.vm_key_pgdn, () -> desktop.pressExtraKey(KeyEvent.KEYCODE_PAGE_DOWN, 0xff56));
+        addKey(R.string.vm_key_del, () -> desktop.pressExtraKey(KeyEvent.KEYCODE_FORWARD_DEL, RfbMessages.DELETE));
+
+        for (int n = 1; n <= 12; n++) {
+            int keycode = KeyEvent.KEYCODE_F1 + (n - 1);
+            int keysym = 0xffbe + (n - 1);
+            addKeyText("F" + n, () -> desktop.pressExtraKey(keycode, keysym));
+        }
+
         desktop.onExtraModifiersChanged(() -> {
             ctrl.setSelected(desktop.isExtraModifierActive(KeyEvent.KEYCODE_CTRL_LEFT));
             alt.setSelected(desktop.isExtraModifierActive(KeyEvent.KEYCODE_ALT_LEFT));
+            shift.setSelected(desktop.isExtraModifierActive(KeyEvent.KEYCODE_SHIFT_LEFT));
+            meta.setSelected(desktop.isExtraModifierActive(KeyEvent.KEYCODE_META_LEFT));
         });
 
-        ImageButton toggle = new ImageButton(context);
-        toggle.setImageResource(R.drawable.ic_vm_keyboard);
-        toggle.setImageTintList(ColorStateList.valueOf(getContext().getColor(R.color.vm_panel_text)));
-        toggle.setBackgroundTintList(keyColors());
+        ImageButton toggle = VmUi.floatingControlButton(context, R.drawable.ic_vm_keyboard, R.string.vm_show_keyboard);
         toggle.setOnClickListener(view -> toggleKeyboard());
         addView(toggle, new LayoutParams(dp(48), dp(48)));
         setKeyboardLabel(toggle, false);
@@ -78,20 +112,20 @@ final class DesktopKeyboard extends LinearLayout {
         super.onDetachedFromWindow();
     }
 
-    int touchAction() {
-        return preferences.getBoolean(DIRECT_TOUCH, false) ? R.string.vm_use_touchpad : R.string.vm_use_direct_touch;
+    boolean isDirectTouch() {
+        return preferences.getBoolean(DIRECT_TOUCH, false);
     }
 
     void toggleTouchMode() {
         togglePreference(DIRECT_TOUCH);
     }
 
-    int extraKeysAction() {
-        return preferences.getBoolean(EXTRA_KEYS, false) ? R.string.vm_hide_extra_keys : R.string.vm_show_extra_keys;
+    boolean isExtraKeysVisible() {
+        return preferences.getBoolean(EXTRA_KEYS, false);
     }
 
-    void toggleExtraKeys() {
-        togglePreference(EXTRA_KEYS);
+    void setExtraKeysVisible(boolean visible) {
+        preferences.edit().putBoolean(EXTRA_KEYS, visible).apply();
     }
 
     private void togglePreference(String key) {
@@ -101,20 +135,19 @@ final class DesktopKeyboard extends LinearLayout {
     private void applyPreferences() {
         desktop.setDirectTouch(preferences.getBoolean(DIRECT_TOUCH, false));
         boolean showKeys = preferences.getBoolean(EXTRA_KEYS, false);
-        keys.setVisibility(showKeys ? VISIBLE : GONE);
+        keysScroll.setVisibility(showKeys ? VISIBLE : GONE);
         if (!showKeys) desktop.clearExtraModifiers();
     }
 
-    int keyboardAction() {
+    boolean isKeyboardVisible() {
         WindowInsets insets = getRootWindowInsets();
-        return insets != null && insets.isVisible(WindowInsets.Type.ime())
-                ? R.string.vm_hide_keyboard : R.string.vm_show_keyboard;
+        return insets != null && insets.isVisible(WindowInsets.Type.ime());
     }
 
     void toggleKeyboard() {
         WindowInsetsController controller = desktop.getWindowInsetsController();
         if (controller == null) return;
-        if (keyboardAction() == R.string.vm_hide_keyboard) {
+        if (isKeyboardVisible()) {
             controller.hide(WindowInsets.Type.ime());
             desktop.clearExtraModifiers();
         } else if (desktop.requestFocus()) {
@@ -128,27 +161,51 @@ final class DesktopKeyboard extends LinearLayout {
         toggle.setTooltipText(label);
     }
 
-    private Button addKey(int label, Runnable press) {
-        Button key = new Button(getContext());
-        key.setAllCaps(false);
+    private TextView addKey(int label, Runnable press) {
+        return addKeyText(getContext().getText(label), press);
+    }
+
+    private TextView addKeyText(CharSequence label, Runnable press) {
+        TextView key = new TextView(getContext());
+        key.setSingleLine(true);
         key.setText(label);
-        key.setTextColor(getContext().getColor(R.color.vm_panel_text));
-        key.setMinWidth(0);
-        key.setPadding(0, 0, 0, 0);
-        key.setBackgroundTintList(keyColors());
+        key.setTextSize(13);
+        key.setGravity(Gravity.CENTER);
+        key.setTextColor(new ColorStateList(
+                new int[][]{{android.R.attr.state_selected}, {}},
+                new int[]{getContext().getColor(R.color.vm_accent), getContext().getColor(R.color.vm_panel_text)}));
+        key.setMinWidth(dp(42));
+        key.setPadding(dp(11), 0, dp(11), 0);
+        key.setBackground(keyBackground());
+        key.setClickable(true);
+        key.setFocusable(true);
         key.setOnClickListener(view -> {
             if (desktop.requestFocus()) press.run();
         });
-        keys.addView(key, new LayoutParams(dp(42), dp(48)));
+        LayoutParams params = new LayoutParams(LayoutParams.WRAP_CONTENT, dp(40));
+        params.setMarginEnd(dp(6));
+        keys.addView(key, params);
         return key;
     }
 
-    private static ColorStateList keyColors() {
-        return new ColorStateList(new int[][]{{android.R.attr.state_selected}, {}},
-                new int[]{0xff7e4229, 0xe0221f28});
+    private RippleDrawable keyBackground() {
+        GradientDrawable normal = new GradientDrawable();
+        normal.setCornerRadius(dp(10));
+        normal.setColor(0xE02A222E);
+        normal.setStroke(dp(1), 0x44FFFFFF);
+
+        GradientDrawable selected = new GradientDrawable();
+        selected.setCornerRadius(dp(10));
+        selected.setColor(getContext().getColor(R.color.vm_accent_container));
+        selected.setStroke(dp(1), getContext().getColor(R.color.vm_accent));
+
+        StateListDrawable states = new StateListDrawable();
+        states.addState(new int[]{android.R.attr.state_selected}, selected);
+        states.addState(new int[]{}, normal);
+        return new RippleDrawable(ColorStateList.valueOf(0x40FFB08A), states, null);
     }
 
     private int dp(int value) {
-        return Math.round(value * getResources().getDisplayMetrics().density);
+        return VmUi.dp(getContext(), value);
     }
 }

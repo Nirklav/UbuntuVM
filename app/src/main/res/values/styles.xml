@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.UbuntuVM" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">@color/vm_accent</item>
+        <item name="colorOnPrimary">@color/vm_accent_ink</item>
+        <item name="colorPrimaryContainer">@color/vm_accent_container</item>
+        <item name="colorOnPrimaryContainer">@color/vm_panel_text</item>
+        <item name="colorSecondary">@color/vm_accent</item>
+        <item name="colorOnSecondary">@color/vm_accent_ink</item>
+        <item name="colorSecondaryContainer">@color/vm_panel_surface_high</item>
+        <item name="colorOnSecondaryContainer">@color/vm_panel_text</item>
+        <item name="colorError">@color/vm_danger</item>
+        <item name="colorOnError">@color/vm_danger_ink</item>
+        <item name="colorErrorContainer">@color/vm_danger_container</item>
+        <item name="colorOnErrorContainer">@color/vm_danger</item>
+        <item name="android:colorBackground">@color/vm_canvas</item>
+        <item name="colorSurface">@color/vm_panel_background</item>
+        <item name="colorOnSurface">@color/vm_panel_text</item>
+        <item name="colorSurfaceVariant">@color/vm_panel_surface</item>
+        <item name="colorOnSurfaceVariant">@color/vm_panel_secondary</item>
+        <item name="colorSurfaceContainerLowest">@color/vm_canvas</item>
+        <item name="colorSurfaceContainerLow">@color/vm_panel_background</item>
+        <item name="colorSurfaceContainer">@color/vm_panel_surface</item>
+        <item name="colorSurfaceContainerHigh">@color/vm_panel_surface_high</item>
+        <item name="colorSurfaceContainerHighest">@color/vm_panel_surface_high</item>
+        <item name="colorOutline">@color/vm_panel_outline</item>
+        <item name="colorOutlineVariant">@color/vm_panel_outline</item>
+        <item name="android:windowBackground">@color/vm_canvas</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="materialAlertDialogTheme">@style/ThemeOverlay.UbuntuVM.Dialog</item>
+    </style>
+
+    <style name="ThemeOverlay.UbuntuVM.Dialog" parent="ThemeOverlay.Material3.MaterialAlertDialog">
+        <item name="colorSurface">@color/vm_panel_background</item>
+        <item name="colorSurfaceContainerHigh">@color/vm_panel_background</item>
+        <item name="colorOnSurface">@color/vm_panel_text</item>
+        <item name="colorOnSurfaceVariant">@color/vm_panel_secondary</item>
+        <item name="colorPrimary">@color/vm_accent</item>
+        <item name="colorOnPrimary">@color/vm_accent_ink</item>
+        <item name="dialogCornerRadius">24dp</item>
+    </style>
+
+    <style name="Theme.UbuntuVM.PanelDialog" parent="Theme.UbuntuVM">
+        <item name="android:windowIsFloating">false</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:backgroundDimEnabled">true</item>
+    </style>
+</resources>

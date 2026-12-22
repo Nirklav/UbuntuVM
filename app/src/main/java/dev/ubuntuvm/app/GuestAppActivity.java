@@ -7,6 +7,7 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.ServiceConnection;
+import android.content.res.Configuration;
 import android.graphics.Rect;
 import android.net.Uri;
 import android.os.Build;
@@ -14,15 +15,21 @@ import android.os.Bundle;
 import android.os.IBinder;
 import android.util.Log;
 import android.view.Gravity;
+import android.view.PointerIcon;
 import android.view.View;
 import android.widget.FrameLayout;
 import android.widget.ImageButton;
-import android.widget.PopupMenu;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import androidx.appcompat.app.AppCompatActivity;
+
+import com.google.android.material.progressindicator.CircularProgressIndicator;
+
+import java.util.List;
 import java.util.function.Consumer;
 
-public final class GuestAppActivity extends Activity {
+public final class GuestAppActivity extends AppCompatActivity {
     private static final String LABEL = "app_name";
     private final Consumer<VmService.State> observer = this::onVmState;
     private VmService.Connection vm;
@@ -30,7 +37,10 @@ public final class GuestAppActivity extends Activity {
     private AppWindow window;
     private DesktopView display;
     private DesktopKeyboard keyboard;
+    private LinearLayout statusContainer;
+    private CircularProgressIndicator statusProgress;
     private TextView status;
+    private VmPanel panel;
     private String appId;
     private boolean bound;
     private boolean resumed;
@@ -98,7 +108,7 @@ public final class GuestAppActivity extends Activity {
     @SuppressWarnings("deprecation") // Android 11–12 use the old task description constructor.
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        RetainedState retained = (RetainedState) getLastNonConfigurationInstance();
+        RetainedState retained = (RetainedState) getLastCustomNonConfigurationInstance();
         if (retained != null) {
             window = retained.window();
             startRequested = retained.startRequested();
@@ -120,26 +130,44 @@ public final class GuestAppActivity extends Activity {
         getWindow().setDecorFitsSystemWindows(false);
 
         FrameLayout layout = new FrameLayout(this);
-        layout.setBackgroundColor(0xff100f11);
+        layout.setBackgroundColor(getColor(R.color.vm_canvas));
         layout.setOnApplyWindowInsetsListener(DesktopView::applyWindowInsetsPadding);
         display = new DesktopView(this);
         display.setContentDescription(label);
         layout.addView(display, new FrameLayout.LayoutParams(-1, -1));
+
+        statusContainer = new LinearLayout(this);
+        statusContainer.setOrientation(LinearLayout.VERTICAL);
+        statusContainer.setGravity(Gravity.CENTER);
+        statusContainer.setPadding(VmUi.dp(this, 24), VmUi.dp(this, 24),
+                VmUi.dp(this, 24), VmUi.dp(this, 24));
+        statusProgress = new CircularProgressIndicator(this);
+        statusProgress.setIndeterminate(true);
+        statusProgress.setIndicatorSize(VmUi.dp(this, 32));
+        statusProgress.setTrackThickness(VmUi.dp(this, 3));
+        statusProgress.setIndicatorColor(getColor(R.color.vm_accent));
+        LinearLayout.LayoutParams progressParams = new LinearLayout.LayoutParams(-2, -2);
+        progressParams.bottomMargin = VmUi.dp(this, 14);
+        statusContainer.addView(statusProgress, progressParams);
+
         status = new TextView(this);
         status.setGravity(Gravity.CENTER);
+        status.setTextSize(15);
+        status.setTextColor(getColor(R.color.vm_panel_secondary));
         status.setText(R.string.vm_connecting);
         status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        layout.addView(status, new FrameLayout.LayoutParams(-1, -1));
+        statusContainer.addView(status, new LinearLayout.LayoutParams(-2, -2));
+        layout.addView(statusContainer, new FrameLayout.LayoutParams(-1, -1));
 
-        ImageButton controls = new ImageButton(this);
-        controls.setImageResource(android.R.drawable.ic_menu_more);
-        controls.setContentDescription(getText(R.string.vm_guest_app_controls));
-        controls.setTooltipText(getText(R.string.vm_guest_app_controls));
-        controls.setAlpha(0.8f);
-        controls.setOnClickListener(this::showControls);
-        int buttonSize = Math.round(48f * getResources().getDisplayMetrics().density);
-        layout.addView(controls, new FrameLayout.LayoutParams(buttonSize, buttonSize,
-                Gravity.CENTER_VERTICAL | Gravity.END));
+        ImageButton controls = VmUi.floatingControlButton(this, R.drawable.ic_vm_controls,
+                R.string.vm_guest_app_controls);
+        controls.setPointerIcon(PointerIcon.getSystemIcon(this, PointerIcon.TYPE_ARROW));
+        controls.setOnClickListener(view -> showControls());
+        FrameLayout.LayoutParams anchor = new FrameLayout.LayoutParams(
+                VmUi.dp(this, 48), VmUi.dp(this, 48), Gravity.CENTER_VERTICAL | Gravity.END);
+        anchor.setMarginEnd(VmUi.dp(this, 12));
+        layout.addView(controls, anchor);
+
         keyboard = DesktopKeyboard.addTo(layout, display);
         setContentView(layout);
         if (window != null) {
@@ -166,6 +194,18 @@ public final class GuestAppActivity extends Activity {
         resumed = false;
         updateClipboardFocus();
         super.onPause();
+    }
+
+    @Override
+    protected void onStop() {
+        dismissPanel();
+        super.onStop();
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (panel != null) panel.updateWidth(this);
     }
 
     @Override
@@ -202,16 +242,24 @@ public final class GuestAppActivity extends Activity {
         switch (vmState.phase()) {
             case STARTING -> {
                 bootAttempted = true;
+                statusProgress.setVisibility(View.VISIBLE);
                 status.setText(vmState.detail());
             }
-            case STOPPING -> status.setText(R.string.vm_stopping);
-            case MAINTENANCE -> status.setText(vmState.detail());
+            case STOPPING -> {
+                statusProgress.setVisibility(View.VISIBLE);
+                status.setText(R.string.vm_stopping);
+            }
+            case MAINTENANCE -> {
+                statusProgress.setVisibility(View.VISIBLE);
+                status.setText(vmState.detail());
+            }
             case READY -> openWindow();
             case IDLE, ERROR -> {
                 if (bootAttempted) {
                     failLaunch(R.string.vm_guest_app_boot_interrupted, vmState.detail());
                 } else if (resumed && !startRequested) {
                     startRequested = true;
+                    statusProgress.setVisibility(View.VISIBLE);
                     status.setText(R.string.vm_starting);
                     try {
                         startForegroundService(new Intent(this, VmService.class));
@@ -240,10 +288,11 @@ public final class GuestAppActivity extends Activity {
     }
 
     private void attachWindow() {
+        statusProgress.setVisibility(View.VISIBLE);
         status.setText(R.string.vm_guest_app_starting);
         display.attachSession(window.session, () -> {
             displayed = true;
-            status.setVisibility(View.GONE);
+            statusContainer.setVisibility(View.GONE);
             keyboard.setVisibility(View.VISIBLE);
             display.requestFocus();
         }, () -> {
@@ -289,6 +338,7 @@ public final class GuestAppActivity extends Activity {
     }
 
     private void showLaunchFailure() {
+        statusProgress.setVisibility(View.GONE);
         status.setText(launchFailure.detail().isEmpty()
                 ? getText(launchFailure.message()) : launchFailure.detail());
     }
@@ -297,6 +347,7 @@ public final class GuestAppActivity extends Activity {
         startRequested = false;
         bootAttempted = false;
         launchFailure = null;
+        statusProgress.setVisibility(View.VISIBLE);
         status.setText(R.string.vm_connecting);
         if (!bound) {
             bound = bindService(new Intent(this, VmService.class), connection, BIND_AUTO_CREATE);
@@ -305,39 +356,55 @@ public final class GuestAppActivity extends Activity {
         advanceLaunch();
     }
 
-    private void showControls(View anchor) {
-        PopupMenu menu = new PopupMenu(this, anchor);
-        if (launchFailure != null) {
-            menu.getMenu().add(R.string.vm_guest_apps_retry).setOnMenuItemClickListener(item -> {
-                retryLaunch();
-                return true;
-            });
-        }
+    private void showControls() {
+        if (panel != null) return;
+        VmPanel opened = new VmPanel(this);
         if (displayed) {
-            menu.getMenu().add(keyboard.keyboardAction()).setOnMenuItemClickListener(item -> {
-                display.post(keyboard::toggleKeyboard);
-                return true;
-            });
-            menu.getMenu().add(keyboard.touchAction()).setOnMenuItemClickListener(item -> {
-                keyboard.toggleTouchMode();
-                return true;
-            });
-            menu.getMenu().add(keyboard.extraKeysAction()).setOnMenuItemClickListener(item -> {
-                keyboard.toggleExtraKeys();
-                return true;
-            });
+            opened.addQuickToggles(List.of(
+                    new VmPanel.QuickTile(
+                            R.drawable.ic_vm_keyboard, R.drawable.ic_vm_keyboard,
+                            R.string.vm_quick_keyboard, R.string.vm_quick_keyboard,
+                            keyboard::isKeyboardVisible, true, () -> display.post(keyboard::toggleKeyboard)),
+                    new VmPanel.QuickTile(
+                            R.drawable.ic_vm_touchpad, R.drawable.ic_vm_touchpad,
+                            R.string.vm_quick_direct_touch, R.string.vm_quick_touchpad,
+                            keyboard::isDirectTouch, false, keyboard::toggleTouchMode)
+            ));
+            opened.addSection(R.string.vm_controls_display_input)
+                    .addSwitch(R.drawable.ic_vm_keyboard, R.string.vm_extra_keys_bar, null,
+                            keyboard.isExtraKeysVisible(), keyboard::setExtraKeysVisible);
         }
-        menu.getMenu().add(displayed ? R.string.vm_guest_app_quit : R.string.vm_guest_app_close)
-                .setOnMenuItemClickListener(item -> {
-            if (displayed) display.closeApp();
-            else finishAndRemoveTask();
-            return true;
+        VmPanel.Section session = opened.addSection(R.string.vm_controls_session);
+        if (launchFailure != null) {
+            session.addRow(R.drawable.ic_vm_reconnect, R.string.vm_guest_apps_retry, null, false, this::retryLaunch);
+        }
+        session.addDangerRow(R.drawable.ic_vm_force_stop,
+                displayed ? R.string.vm_guest_app_quit : R.string.vm_guest_app_close,
+                null, () -> {
+                    if (displayed) display.closeApp();
+                    else finishAndRemoveTask();
+                });
+
+        panel = opened;
+        opened.setOnDismissListener(dismissed -> {
+            if (panel != opened) return;
+            panel = null;
+            Runnable selected = opened.selectedAction();
+            if (selected != null && resumed) selected.run();
+            if (displayed) display.requestFocus();
         });
-        menu.show();
+        opened.show();
+    }
+
+    private void dismissPanel() {
+        VmPanel opened = panel;
+        panel = null;
+        if (opened != null) opened.dismiss();
     }
 
     @Override
-    public Object onRetainNonConfigurationInstance() {
+    @SuppressWarnings("deprecation") // Retains the live broker session across config changes.
+    public Object onRetainCustomNonConfigurationInstance() {
         if (isFinishing()) return null;
         DesktopView.Pointer pointer = window == null ? null : display.pointerPosition();
         RetainedState retained = new RetainedState(window, pointer, startRequested, bootAttempted, launchFailure);
@@ -348,6 +415,7 @@ public final class GuestAppActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        dismissPanel();
         if (window != null) closeWindow();
         else if (display != null) display.detachSession();
         clearVmConnection();

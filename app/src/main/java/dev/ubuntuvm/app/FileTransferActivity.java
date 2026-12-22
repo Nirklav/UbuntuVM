@@ -6,6 +6,7 @@ import android.content.ComponentName;
 import android.content.Intent;
 import android.content.ServiceConnection;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
@@ -13,14 +14,22 @@ import android.os.IBinder;
 import android.os.Process;
 import android.provider.OpenableColumns;
 import android.util.Log;
+import android.view.Gravity;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.ArrayAdapter;
-import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.TextView;
 import android.widget.Toast;
+
+import androidx.appcompat.app.AppCompatActivity;
+
+import com.google.android.material.appbar.MaterialToolbar;
+import com.google.android.material.button.MaterialButton;
+import com.google.android.material.progressindicator.CircularProgressIndicator;
 
 import java.io.BufferedOutputStream;
 import java.io.File;
@@ -38,7 +47,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
 
-public class FileTransferActivity extends Activity {
+public class FileTransferActivity extends AppCompatActivity {
     private final ExecutorService transfers = Executors.newSingleThreadExecutor();
     private final List<GuestFiles.Entry> entries = new ArrayList<>();
     private final Consumer<VmService.State> observer = this::showState;
@@ -52,11 +61,13 @@ public class FileTransferActivity extends Activity {
     private String path = "";
     private String cursor = "";
     private List<Uri> sources = List.of();
+    private MaterialToolbar toolbar;
+    private CircularProgressIndicator progress;
     private TextView status;
-    private Button action;
-    private Button up;
-    private Button more;
-    private ArrayAdapter<String> names;
+    private MaterialButton action;
+    private MaterialButton up;
+    private MaterialButton more;
+    private ArrayAdapter<GuestFiles.Entry> entryAdapter;
 
     private final ServiceConnection connection = new ServiceConnection() {
         @Override public void onServiceConnected(ComponentName name, IBinder service) {
@@ -66,7 +77,7 @@ public class FileTransferActivity extends Activity {
 
         @Override public void onServiceDisconnected(ComponentName name) {
             vm = null;
-            status.setText(R.string.vm_service_unavailable);
+            setStatus(getString(R.string.vm_service_unavailable), false);
             action.setEnabled(false);
         }
     };
@@ -96,47 +107,144 @@ public class FileTransferActivity extends Activity {
             path = saved.getString("path", "");
         }
 
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(getColor(R.color.vm_canvas));
+
+        toolbar = new MaterialToolbar(this);
+        toolbar.setBackgroundColor(getColor(R.color.vm_panel_background));
+        toolbar.setTitle(incoming ? R.string.vm_share_import : R.string.vm_share_ubuntu);
+        toolbar.setTitleTextColor(getColor(R.color.vm_panel_text));
+        toolbar.setSubtitleTextColor(getColor(R.color.vm_panel_secondary));
+        toolbar.setNavigationIcon(R.drawable.ic_vm_back);
+        toolbar.setNavigationIconTint(getColor(R.color.vm_panel_text));
+        toolbar.setNavigationContentDescription(R.string.vm_back);
+        toolbar.setNavigationOnClickListener(view -> finish());
+        root.addView(toolbar, new LinearLayout.LayoutParams(-1, -2));
+        root.addView(VmUi.divider(this, 0));
+
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
-        int padding = Math.round(20 * getResources().getDisplayMetrics().density);
+        int padding = VmUi.dp(this, 16);
         content.setPadding(padding, padding, padding, padding);
+
+        LinearLayout statusRow = new LinearLayout(this);
+        statusRow.setOrientation(LinearLayout.HORIZONTAL);
+        statusRow.setGravity(Gravity.CENTER_VERTICAL);
+        progress = new CircularProgressIndicator(this);
+        progress.setIndeterminate(true);
+        progress.setIndicatorSize(VmUi.dp(this, 20));
+        progress.setTrackThickness(VmUi.dp(this, 2));
+        progress.setIndicatorColor(getColor(R.color.vm_accent));
+        progress.setVisibility(View.VISIBLE);
+        LinearLayout.LayoutParams progressParams = new LinearLayout.LayoutParams(-2, -2);
+        progressParams.setMarginEnd(VmUi.dp(this, 10));
+        statusRow.addView(progress, progressParams);
+
         status = new TextView(this);
-        status.setTextAppearance(android.R.style.TextAppearance_Material_Title);
+        status.setTextSize(15);
+        status.setTextColor(getColor(R.color.vm_panel_secondary));
         status.setText(R.string.vm_connecting);
-        content.addView(status);
-        action = new Button(this);
+        statusRow.addView(status, new LinearLayout.LayoutParams(0, -2, 1));
+        LinearLayout.LayoutParams statusRowParams = new LinearLayout.LayoutParams(-1, -2);
+        statusRowParams.bottomMargin = VmUi.dp(this, 12);
+        content.addView(statusRow, statusRowParams);
+
+        action = new MaterialButton(this);
         action.setAllCaps(false);
+        action.setCornerRadius(VmUi.dp(this, 22));
         action.setText(R.string.vm_share_import);
         action.setVisibility(incoming ? View.VISIBLE : View.GONE);
         action.setEnabled(false);
         action.setOnClickListener(view -> beginImport());
-        content.addView(action);
+        content.addView(action, new LinearLayout.LayoutParams(-2, -2));
 
         if (!incoming) {
-            up = new Button(this);
+            up = new MaterialButton(this, null,
+                    com.google.android.material.R.attr.materialButtonOutlinedStyle);
             up.setAllCaps(false);
+            up.setCornerRadius(VmUi.dp(this, 14));
             up.setText(R.string.vm_share_up);
             up.setVisibility(View.GONE);
             up.setOnClickListener(view -> openDirectory(path.substring(0, Math.max(0, path.lastIndexOf('/')))));
-            content.addView(up);
+            LinearLayout.LayoutParams upParams = new LinearLayout.LayoutParams(-2, -2);
+            upParams.bottomMargin = VmUi.dp(this, 8);
+            content.addView(up, upParams);
+
             ListView list = new ListView(this);
-            names = new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, new ArrayList<>());
-            list.setAdapter(names);
+            list.setDivider(null);
+            entryAdapter = new ArrayAdapter<>(this, 0, entries) {
+                @Override
+                public View getView(int position, View recycled, ViewGroup parent) {
+                    LinearLayout row = recycled == null ? createEntryRow() : (LinearLayout) recycled;
+                    GuestFiles.Entry entry = getItem(position);
+                    ImageView icon = (ImageView) row.getChildAt(0);
+                    TextView name = (TextView) row.getChildAt(1);
+                    ImageView chevron = (ImageView) row.getChildAt(2);
+                    icon.setImageResource(entry.directory() ? R.drawable.ic_vm_folder : R.drawable.ic_vm_file);
+                    icon.setImageTintList(ColorStateList.valueOf(getColor(
+                            entry.directory() ? R.color.vm_accent : R.color.vm_panel_secondary)));
+                    name.setText(entry.name());
+                    chevron.setVisibility(entry.directory() ? View.VISIBLE : View.GONE);
+                    return row;
+                }
+            };
+            list.setAdapter(entryAdapter);
             list.setOnItemClickListener((parent, view, position, id) -> select(entries.get(position)));
             content.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
-            more = new Button(this);
+
+            more = new MaterialButton(this, null,
+                    com.google.android.material.R.attr.materialButtonOutlinedStyle);
             more.setAllCaps(false);
+            more.setCornerRadius(VmUi.dp(this, 14));
             more.setText(R.string.vm_share_more);
             more.setVisibility(View.GONE);
             more.setOnClickListener(view -> loadDirectory());
-            content.addView(more);
+            LinearLayout.LayoutParams moreParams = new LinearLayout.LayoutParams(-1, -2);
+            moreParams.topMargin = VmUi.dp(this, 8);
+            content.addView(more, moreParams);
         }
+
+        root.addView(content, new LinearLayout.LayoutParams(-1, 0, 1));
         FrameLayout layout = new FrameLayout(this);
+        layout.setBackgroundColor(getColor(R.color.vm_canvas));
         layout.setOnApplyWindowInsetsListener(DesktopView::applyWindowInsetsPadding);
-        layout.addView(content, new FrameLayout.LayoutParams(-1, -1));
+        layout.addView(root, new FrameLayout.LayoutParams(-1, -1));
         setContentView(layout);
         bound = bindService(new Intent(this, VmService.class), connection, BIND_AUTO_CREATE);
-        if (!bound) status.setText(R.string.vm_service_unavailable);
+        if (!bound) setStatus(getString(R.string.vm_service_unavailable), false);
+    }
+
+    private LinearLayout createEntryRow() {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(VmUi.dp(this, 52));
+        row.setPadding(VmUi.dp(this, 12), VmUi.dp(this, 10), VmUi.dp(this, 12), VmUi.dp(this, 10));
+        row.setBackground(VmUi.roundedRipple(this, R.color.vm_canvas, 12, 0x26FFFFFF));
+
+        ImageView icon = new ImageView(this);
+        LinearLayout.LayoutParams iconParams = new LinearLayout.LayoutParams(
+                VmUi.dp(this, 22), VmUi.dp(this, 22));
+        iconParams.setMarginEnd(VmUi.dp(this, 14));
+        row.addView(icon, iconParams);
+
+        TextView name = new TextView(this);
+        name.setTextSize(15);
+        name.setTextColor(getColor(R.color.vm_panel_text));
+        row.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
+
+        ImageView chevron = new ImageView(this);
+        chevron.setImageResource(R.drawable.ic_vm_chevron_right);
+        chevron.setImageTintList(ColorStateList.valueOf(getColor(R.color.vm_panel_secondary)));
+        row.addView(chevron, new LinearLayout.LayoutParams(VmUi.dp(this, 20), VmUi.dp(this, 20)));
+        return row;
+    }
+
+    private void setStatus(CharSequence text, boolean showProgress) {
+        progress.setVisibility(showProgress ? View.VISIBLE : View.GONE);
+        status.setText(text);
+        status.setVisibility(text == null || text.length() == 0 ? View.GONE : View.VISIBLE);
     }
 
     @Override protected void onSaveInstanceState(Bundle outState) {
@@ -163,22 +271,23 @@ public class FileTransferActivity extends Activity {
             if (requested && ready) {
                 beginImport();
             } else if (phase == VmService.Phase.STARTING || phase == VmService.Phase.MAINTENANCE) {
-                status.setText(state.detail());
+                setStatus(state.detail(), true);
             } else if (phase == VmService.Phase.STOPPING) {
                 requested = false;
-                status.setText(R.string.vm_stopping);
+                setStatus(getString(R.string.vm_stopping), true);
             } else {
                 if (phase == VmService.Phase.ERROR) requested = false;
-                status.setText(state.detail().isEmpty() || phase == VmService.Phase.IDLE
+                setStatus(state.detail().isEmpty() || phase == VmService.Phase.IDLE
                         ? getResources().getQuantityString(R.plurals.vm_share_received, sources.size(), sources.size())
-                        : state.detail());
+                        : state.detail(), false);
             }
         } else if (phase == VmService.Phase.READY) {
             if (previous != phase) openDirectory(path);
         } else {
-            status.setText(R.string.vm_share_guest_stopped);
-            names.clear();
+            toolbar.setSubtitle(null);
+            setStatus(getString(R.string.vm_share_guest_stopped), false);
             entries.clear();
+            entryAdapter.notifyDataSetChanged();
             up.setVisibility(View.GONE);
             more.setVisibility(View.GONE);
         }
@@ -190,12 +299,12 @@ public class FileTransferActivity extends Activity {
             if (phase != VmService.Phase.IDLE && phase != VmService.Phase.ERROR) return;
             requested = true;
             action.setEnabled(false);
-            status.setText(R.string.vm_starting);
+            setStatus(getString(R.string.vm_starting), true);
             try {
                 startForegroundService(new Intent(this, VmService.class));
             } catch (IllegalStateException | SecurityException error) {
                 requested = false;
-                status.setText(R.string.vm_start_failed);
+                setStatus(getString(R.string.vm_start_failed), false);
                 action.setEnabled(true);
             }
             return;
@@ -203,7 +312,7 @@ public class FileTransferActivity extends Activity {
         requested = false;
         busy = true;
         action.setVisibility(View.GONE);
-        status.setText(R.string.vm_share_copying);
+        setStatus(getString(R.string.vm_share_copying), true);
         transfers.execute(() -> {
             GuestFiles files = new GuestFiles(apps);
             int copied = 0;
@@ -222,10 +331,10 @@ public class FileTransferActivity extends Activity {
                 if (isDestroyed() || isFinishing()) return;
                 busy = false;
                 importFinished = true;
-                status.setText(count == sources.size()
+                setStatus(count == sources.size()
                         ? getResources().getQuantityString(R.plurals.vm_share_imported, count, count)
                         : getResources().getQuantityString(R.plurals.vm_share_partial, sources.size(),
-                                count, sources.size()));
+                                count, sources.size()), false);
                 action.setText(android.R.string.ok);
                 action.setVisibility(View.VISIBLE);
                 action.setEnabled(true);
@@ -278,7 +387,8 @@ public class FileTransferActivity extends Activity {
         path = next;
         cursor = "";
         entries.clear();
-        names.clear();
+        entryAdapter.notifyDataSetChanged();
+        toolbar.setSubtitle(location());
         more.setVisibility(View.GONE);
         up.setVisibility(path.isEmpty() ? View.GONE : View.VISIBLE);
         loadDirectory();
@@ -291,7 +401,7 @@ public class FileTransferActivity extends Activity {
         setBrowseButtons(false);
         String folder = path;
         String after = cursor;
-        status.setText(R.string.vm_share_loading);
+        setStatus(getString(R.string.vm_share_loading), true);
         transfers.execute(() -> {
             GuestFiles.Page page = null;
             try {
@@ -303,17 +413,18 @@ public class FileTransferActivity extends Activity {
             runOnUiThread(() -> {
                 if (!finishBrowseWork()) return;
                 if (loaded == null) {
-                    status.setText(R.string.vm_share_list_failed);
+                    setStatus(getString(R.string.vm_share_list_failed), false);
                     more.setText(R.string.vm_guest_apps_retry);
                     more.setVisibility(View.VISIBLE);
                     return;
                 }
                 for (GuestFiles.Entry entry : loaded.entries()) {
                     entries.add(entry);
-                    names.add(entry.directory() ? entry.name() + "/" : entry.name());
                     cursor = entry.name();
                 }
-                status.setText(entries.isEmpty() ? getString(R.string.vm_share_empty, location()) : location());
+                entryAdapter.notifyDataSetChanged();
+                toolbar.setSubtitle(location());
+                setStatus(entries.isEmpty() ? getString(R.string.vm_share_empty, location()) : "", false);
                 more.setText(R.string.vm_share_more);
                 more.setVisibility(loaded.hasMore() ? View.VISIBLE : View.GONE);
             });
@@ -330,7 +441,7 @@ public class FileTransferActivity extends Activity {
         }
         busy = true;
         setBrowseButtons(false);
-        status.setText(R.string.vm_share_copying);
+        setStatus(getString(R.string.vm_share_copying), true);
         transfers.execute(() -> {
             File file = null;
             try {
@@ -349,7 +460,7 @@ public class FileTransferActivity extends Activity {
             File shared = file;
             runOnUiThread(() -> {
                 if (!finishBrowseWork()) return;
-                status.setText(location());
+                setStatus("", false);
                 if (shared == null) Toast.makeText(this, R.string.vm_share_failed, Toast.LENGTH_LONG).show();
                 else share(shared);
             });
@@ -361,9 +472,10 @@ public class FileTransferActivity extends Activity {
         busy = false;
         setBrowseButtons(true);
         if (phase == VmService.Phase.READY) return true;
-        status.setText(R.string.vm_share_guest_stopped);
-        names.clear();
+        toolbar.setSubtitle(null);
+        setStatus(getString(R.string.vm_share_guest_stopped), false);
         entries.clear();
+        entryAdapter.notifyDataSetChanged();
         up.setVisibility(View.GONE);
         more.setVisibility(View.GONE);
         return false;
@@ -386,5 +498,4 @@ public class FileTransferActivity extends Activity {
         send.setClipData(ClipData.newRawUri(file.getName(), uri));
         startActivity(Intent.createChooser(send, getText(R.string.vm_share_ubuntu)));
     }
-
 }

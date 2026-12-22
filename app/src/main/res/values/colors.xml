@@ -1,10 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="launcher_background">#F7E8DE</color>
+    <color name="vm_canvas">#100F11</color>
     <color name="vm_accent">#FFB08A</color>
     <color name="vm_accent_ink">#2F1712</color>
-    <color name="vm_panel_background">#211A24</color>
-    <color name="vm_panel_surface">#302633</color>
+    <color name="vm_accent_container">#4F2B1D</color>
+    <color name="vm_panel_background">#1D1720</color>
+    <color name="vm_panel_surface">#2A222E</color>
+    <color name="vm_panel_surface_high">#362C3B</color>
+    <color name="vm_panel_outline">#4A3E50</color>
     <color name="vm_panel_text">#FFF6F2</color>
-    <color name="vm_panel_secondary">#D6C4CF</color>
+    <color name="vm_panel_secondary">#C9B7C4</color>
+    <color name="vm_danger">#FFB4AB</color>
+    <color name="vm_danger_ink">#5C1410</color>
+    <color name="vm_danger_container">#4B1F22</color>
 </resources>
