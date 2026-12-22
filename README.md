@@ -2,7 +2,7 @@
 
 UbuntuVM is a standalone Android app that runs Ubuntu 24.04 with the GNOME desktop locally on ARM64 Android devices (built and tuned for the Galaxy Z Fold8 and Samsung DeX) using ARM64 User-Mode Linux (UML).
 
-The app manages an ARM64 UML kernel (4 GiB RAM, 4 vCPUs), a standalone `vhost-user-gpu` + `virglrenderer` graphics service rendering into Android hardware buffers, `libslirp` networking, audio forwarding, and TigerVNC for X11 input and clipboard sync. See [ARCHITECTURE.md](ARCHITECTURE.md) and [BENCHMARKS.md](BENCHMARKS.md) for technical details.
+The app manages an ARM64 UML kernel (configurable RAM and vCPUs, defaulting to 4 GiB / 4 vCPUs), a standalone `vhost-user-gpu` + `virglrenderer` graphics service rendering into Android hardware buffers, `libslirp` networking with optional TCP port forwarding, bidirectional audio and microphone forwarding, and TigerVNC for X11 input and clipboard sync. See [ARCHITECTURE.md](ARCHITECTURE.md) and [BENCHMARKS.md](BENCHMARKS.md) for technical details.
 
 ## Screenshots
 
@@ -16,7 +16,8 @@ The app manages an ARM64 UML kernel (4 GiB RAM, 4 vCPUs), a standalone `vhost-us
 
 ## Usage
 
-- **Controls & session**: Tap the translucent tab on the right edge to open controls (reconnect, minimize, shut down, toggle system bars, view guest integration version). On GNOME disks, `ubuntu` can also shut down from the GNOME system menu without a password.
+- **Controls & session**: Tap the translucent tab on the right edge to open controls (toggle **Audio** and **Mic**, switch input modes, hide system bars, reboot, shut down, or force stop). On GNOME disks, `ubuntu` can also shut down from the GNOME system menu without a password.
+- **VM settings**: Configure guest RAM (1–16 GiB), vCPU count, and TCP port forwarding from the start screen before booting Ubuntu.
 - **Display profiles**: Set Ubuntu resolution and UI scale per screen (cover, unfolded, DeX / external display). At 1920 × 1200, the virtual display offers 60, 90, and 120 Hz (configurable in Ubuntu **Settings → Displays**).
 - **Input & clipboard**: The touchscreen acts as a touchpad by default (one-finger move/tap, two-finger tap for right-click, two-finger vertical scroll, tap-and-hold-drag to drag), or switch to **Use direct touch** in controls. Toggle the Android keyboard at the bottom right and enable **Show extra keys** for `Esc`, `Tab`, `Ctrl`, and `Alt`. Plain text clipboard syncs automatically between Android and Ubuntu.
 - **Separate app windows**: Open **Apps** from the start screen or controls to launch Linux apps in their own resizable Android windows (including DeX and One UI pop-up view), or tap **+** to pin a Home screen shortcut. Up to three apps stream with VirGL hardware acceleration; additional apps fall back to TigerVNC + Openbox.
