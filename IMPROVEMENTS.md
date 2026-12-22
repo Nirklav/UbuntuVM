@@ -1,36 +1,18 @@
 # UbuntuVM Improvement Report
 
-For daily use on the Galaxy Z Fold8 and in Samsung DeX, prioritize audio output. Revisit guest Vulkan when there is a specific application to support.
+For daily use on the Galaxy Z Fold8 and in Samsung DeX, focus on the remaining reliability, recovery, and desktop UX items below. Revisit guest Vulkan when there is a specific application to support.
 
 This report draws on the repository source, Galaxy SM-F971B benchmarks, and documentation from comparable projects.
 
-## Everyday use
-
-**Audio output.** Route guest playback through Android so Linux apps use the phone's volume controls and current output device, including Bluetooth headphones. Playback is a useful first milestone by itself. [Podroid desktop and audio](https://github.com/ExTV/Podroid#features)
-
 ## Fixes and reliability
-
-### P0 — Daily-use stability
-
-- **Dynamic DNS updates on network change.** DNS servers are currently passed only once at boot (`podroid.dns=`), so switching between Wi-Fi, mobile data, or a VPN can break guest name resolution until reboot. Watch `ConnectivityManager.NetworkCallback` and refresh guest DNS on the fly (or proxy DNS on the host). [Boot parameters](app/src/main/java/dev/ubuntuvm/app/GuestRuntime.java#L58)
-- **Guest clock and timezone sync after Android sleep (Doze).** `systemd.clock-usec` is only set at startup; after long device sleep, the UML clock can drift and break TLS verification and `apt`. Resync guest time and timezone on resume.
-- **AudioFocus and noisy-output handling.** Handle Android `AudioFocus` (duck/pause during calls or other media) and `ACTION_AUDIO_BECOMING_NOISY` (pause when Bluetooth headphones disconnect) in the audio bridge. [Audio bridge](app/src/main/java/dev/ubuntuvm/app/AudioBridge.java)
-- **Force stop and reboot controls.** Add a **Reboot** action and a **Force stop** fallback in the controls panel so a hung guest does not require waiting through the full 140-second shutdown timeout. [Shutdown wait](app/src/main/java/dev/ubuntuvm/app/VmService.java#L49)
 
 ### P1 — Recovery and diagnostics
 
 - **Show app output on launch failure.** Display stdout/stderr when a separate app window fails to open so users can diagnose broken launchers or missing libraries.
-- **Interactive recovery console and live logs.** Expose an emergency TTY/serial console and allow viewing logs during normal operation (not only on startup failure) to recover from broken Xorg/GNOME upgrades.
+- **Interactive recovery console and live logs.** Expose an emergency TTY/serial console and live log streaming (beyond the static startup log already shown in Controls) to recover from broken GNOME/Wayland upgrades.
 - **Reclaim freed disk space (`fstrim` / punch-hole).** Support discard or offline hole-punching on `system.img` so deleting files inside Ubuntu frees storage on Android.
 
 ## Feature and UX improvements
-
-### P0 — High impact, moderate effort
-
-- **Configurable RAM and vCPU count.** Replace the hardcoded `mem=4096M` and `ncpus=4` values with user settings so high-RAM devices can allocate 6–8+ GiB for browsers and IDEs. [UML startup](app/src/main/java/dev/ubuntuvm/app/UmlEngine.java#L54)
-- **User-configurable TCP port forwarding.** Extend `uml-network` beyond the internal Unix sockets (`5900`–`5902`) to forward guest TCP ports (such as SSH `:22` or local dev servers `:3000`/`:8080`) to Android `127.0.0.1`. [Socket routing](build-uml/android-services/uml-network.c#L194)
-- **Expanded extra-keys bar.** Add arrow keys, `Super`, `Shift`, `Home`/`End`/`PgUp`/`PgDn`, and `F1`–`F12` alongside `Esc`, `Tab`, `Ctrl`, and `Alt`. [Desktop keyboard](app/src/main/java/dev/ubuntuvm/app/DesktopKeyboard.java#L41)
-- **Foreground notification actions.** Add quick **Open** and **Shut down** actions directly in the `VmService` notification. [VM service](app/src/main/java/dev/ubuntuvm/app/VmService.java)
 
 ### P1 — Desktop and DeX UX
 
@@ -63,7 +45,7 @@ Measure input-to-presentation latency, compositor time, wait time, and pixel cop
 
 | Project | Idea for UbuntuVM |
 | --- | --- |
-| Podroid | Review its audio bridge, startup stage reporting, and port forwarding. A first port-forwarding feature could let Android open a development server running in Ubuntu through `localhost`. [Podroid](https://github.com/ExTV/Podroid#features) |
+| Podroid | Review its startup stage reporting for clearer boot progress. [Podroid](https://github.com/ExTV/Podroid#features) |
 | DroidNative | Offer per-app scale and input settings and show the application's output when its window fails to open. Android notifications and media controls are candidates for a later release. [DroidNative](https://github.com/DroidNative/DroidNativeApp#using-droidnative) |
 | MagicDesk | Consider drag and drop for file exchange. [MagicDesk](https://github.com/mekhontsev/magicdesk) |
 
